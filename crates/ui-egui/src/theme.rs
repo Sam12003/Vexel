@@ -159,7 +159,7 @@ impl PartialEq for AppTheme {
 impl Default for AppTheme {
     /// The suite default, Pro (Medium Gray).
     fn default() -> Self {
-        Self::from(Palette::ProMedium)
+        Self::from(Palette::Pro)
     }
 }
 
@@ -449,7 +449,7 @@ impl Tokens {
             },
             Palette::Pro => Tokens {
                 dark: kind.is_dark(),
-                chrome: Color32::from_rgb(50, 50, 50),
+                chrome: Color32::from_rgb(38, 38, 38),
                 canvas: Color32::from_rgb(25, 25, 25),
                 dock: Color32::from_rgb(38, 38, 38),
                 card: Color32::from_rgb(50, 50, 50),

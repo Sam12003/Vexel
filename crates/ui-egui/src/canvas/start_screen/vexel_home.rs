@@ -5,10 +5,10 @@ use craft::ui::shell::{RecentRows, StartAction, StartScreen};
 use egui::{vec2, Align2, Button, Color32, Rect, RichText, Stroke, StrokeKind, Ui, UiBuilder};
 
 // Neutral palette: change these four to recolour the page
-const NAVY: Color32 = Color32::from_rgb(30, 30, 30);
+const NAVY: Color32 = Color32::from_rgb(25, 25, 25);
 const PANEL: Color32 = Color32::from_rgb(38, 38, 38);
-const FIELD: Color32 = Color32::from_rgb(48, 48, 48);
-const BLUE: Color32 = Color32::from_rgb(74, 127, 208);
+const FIELD: Color32 = Color32::from_rgb(50, 50, 50);
+const BLUE: Color32 = Color32::from_rgb(55, 142, 240);
 
 fn theme(ui: &mut Ui) {
     let mut v = egui::Visuals::dark();
