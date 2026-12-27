@@ -16,7 +16,14 @@ const HOME_CARD_ZOOM: f32 = 1.65;
 /// The Home screen in the document area. The recent list is File › Open Recent's: as many files as Preferences › File
 /// Handling › Recent File List Contains keeps (#12234). It is empty on the web, which has no paths to reopen, and with
 /// Show Home Recent Files off.
+
+#[path = "start_screen/vexel_home.rs"]
+mod vexel_home;
+
 pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    vexel_home::show(app, ui);
+    return;
+    
     let ctx = ui.ctx().clone();
     let show_recent = !cfg!(target_arch = "wasm32") && app.session.prefs().interface.show_home_recent_files;
     let cap = app.recent_cap();
