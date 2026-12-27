@@ -21,11 +21,21 @@ use super::{PhotocraftApp, canvas_view};
 use super::{sampling, tools};
 use crate::state::ViewKey;
 
+pub fn document_area(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui) {
+    let mut room = ui.available_rect_before_wrap();
+    if !app.home_screen_up() {
+        room = crate::node_panel::show(app, ui, room);
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+        document_area_inner(app, ui)
+    });
+}
+
 /// The canvas panel with the tab strip and the document, or the Home screen; then drops layers dragged onto another
 /// document (`layer_transfer`). The tabs and documents are a memoized view keyed by `region_versions::canvas`, and the
 /// dock's column around the area replays with that version too: the app work every pass needs ([`each_pass`]) runs
 /// outside both, before the window's body.
-pub fn document_area(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+pub fn document_area_inner(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     crate::panels::status_bar::document_area_status(app, ui);
     crate::transform_tool::poll_preview(app, ui.ctx());
     // Files the OS drops on the main window outside the tab strip: the Home screen has no other target (#16588).

@@ -106,7 +106,9 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                     for p in built_in().into_iter().chain(s.saved.clone()) {
-                        if card(ui, &p, false, vec2(190.0, 150.0)) { s.start(&p); }
+                        let r = card(ui, &p, false, vec2(190.0, 150.0));
+                        if r.clicked() { s.start(&p); }
+                        delete_menu(&r, &mut s, &p.name);
                     }
                 });
                 ui.add_space(24.0);
@@ -178,8 +180,20 @@ fn size_box(ui: &mut Ui, px: &mut u32, per: f32) {
     }
 }
 
+fn delete_menu(card: &egui::Response, s: &mut State, name: &str) {
+    if !s.saved.iter().any(|p| p.name == name) { return; } // built-in presets stay
+    card.context_menu(|ui| {
+        if ui.button("Delete preset").clicked() {
+            s.saved.retain(|p| p.name != name);
+            let text: String = s.saved.iter().map(|p| format!("{}|{}|{}|{}\n", p.name, p.w, p.h, p.ppi)).collect();
+            if let Err(e) = std::fs::write(FILE, text) { s.message = e.to_string(); }
+            ui.close();
+        }
+    });
+}
+
 /// A preset card: page icon, name and size.
-fn card(ui: &mut Ui, p: &Preset, selected: bool, size: egui::Vec2) -> bool {
+fn card(ui: &mut Ui, p: &Preset, selected: bool, size: egui::Vec2) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, 8.0, if selected || response.hovered() { FIELD } else { PANEL });
@@ -200,7 +214,7 @@ fn card(ui: &mut Ui, p: &Preset, selected: bool, size: egui::Vec2) -> bool {
     };
     text(36.0, p.name.clone(), 14.0, Color32::WHITE);
     text(17.0, format!("{} x {} px @ {} ppi", p.w, p.h, p.ppi), 11.0, Color32::from_rgb(140, 155, 200));
-    response.clicked()
+    response
 }
 
 fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
@@ -226,7 +240,9 @@ fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
                     if s.hide_presets { return; }
                     egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                         for p in built_in().into_iter().chain(s.saved.clone()) {
-                            if card(ui, &p, s.name == p.name, vec2(170.0, 130.0)) { s.start(&p); }
+                            let r = card(ui, &p, s.name == p.name, vec2(170.0, 130.0));
+                            if r.clicked() { s.start(&p); }
+                            delete_menu(&r, s, &p.name);
                         }
                     });
                 });

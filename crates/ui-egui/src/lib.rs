@@ -31,6 +31,7 @@ macro_rules! tl_en {
 }
 mod agent_panel;
 pub(crate) mod automation_preview;
+mod node_panel;
 mod brush_mode_menu;
 pub mod canvas;
 mod channel_titles;
