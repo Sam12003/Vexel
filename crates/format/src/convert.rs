@@ -706,6 +706,7 @@ impl Loader<'_> {
             clipped: m.clipped,
             mask,
             vector_mask: m.vector_mask.clone(),
+            nodes: Vec::new(),
             frame: frame.map(Box::new),
             effects: {
                 // A bundle saved before effects became canonical can hold them in add order; the

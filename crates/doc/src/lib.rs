@@ -839,6 +839,8 @@ pub struct Layer {
     pub effects: Effects,
     pub label: LabelColor,
     pub content: LayerContent,
+    /// VEXEL: adjustment nodes applied to this layer only, in order.
+    pub nodes: Vec<Adjustment>,
     /// Frame Tool container; its clipping outline and image have independent placements. Boxed:
     /// inline it grows every layer by 224 bytes, and deep documents recurse on small stacks.
     pub frame: Option<Box<Frame>>,
@@ -907,6 +909,7 @@ impl Layer {
             effects: Effects { enabled: true, ..Default::default() },
             label: LabelColor::None,
             content,
+            nodes: vec![Adjustment::Exposure { exposure: 10.0, offset: 0.0, gamma: 1.0 }],
             frame: None,
             psd_blocks: Vec::new(),
             psd_id: None,

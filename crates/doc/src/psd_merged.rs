@@ -122,6 +122,7 @@ fn same_layer(a: &Layer, b: &Layer) -> bool {
         video,
         xmp,
         generative,
+        nodes: _,
     } = a;
     let content_matches = match (content, &b.content) {
         (LayerContent::Group(x), LayerContent::Group(y)) => {

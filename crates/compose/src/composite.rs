@@ -624,9 +624,20 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         return blend_adjusted_with(layer, clipped, adjusted, mv, backdrop, cx, alloc);
     }
 
+    // VEXEL: run this layer's own nodes on its pixels only
+    if !layer.nodes.is_empty() && !matches!(layer.content, LayerContent::Group(_)) {
+        
+        let Some(mut content) = render_content_with(layer, rect, cx, alloc)? else { return Ok(()) };
+        for adj in &layer.nodes {
+            cx.apply_layer_adjustment(layer.id, adj, &mut content);
+        }
+        advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
+        blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
+        return Ok(());
+    }
+
     if effects::has_effects(layer) {
-        // Layer / Vector Mask Hides Effects: the effects are built without that mask, which then
-        // hides the finished layer and effects.
+        // Layer / Vector Mask Hides Effects
         let src = advanced::effects_source(layer);
         let hide = advanced::hiding_mask(layer, rect, cx);
         let before = if hide.is_some() { Some(alloc.clone(backdrop)?) } else { None };
@@ -637,6 +648,7 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         recycle_mask(hide);
         return Ok(());
     }
+
     let split_fill = split_layer_fill(layer);
     if (split_fill || clipped.iter().any(|c| c.visible))
         && let Some((mut content, stroke, mask)) = split_parts_with(layer, rect, cx, alloc)?

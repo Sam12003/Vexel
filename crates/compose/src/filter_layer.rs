@@ -68,10 +68,22 @@ pub fn holds_filter(layers: &[Layer]) -> bool {
     scan(layers, 0)
 }
 
+/// VEXEL: layers with nodes take the same route as filter layers.
+pub fn has_filter_layers(doc: &Document) -> bool {
+    has_vexel_nodes(&doc.layers) || has_filter_layers_inner(doc)
+}
+
+fn has_vexel_nodes(layers: &[photocraft_doc::Layer]) -> bool {
+    layers.iter().any(|l| {
+        !l.nodes.is_empty()
+            || matches!(&l.content, photocraft_doc::LayerContent::Group(g) if has_vexel_nodes(&g.children))
+    })
+}
+
 /// Whether `doc` draws a filter layer anywhere. The GPU compositor leaves such a document to the CPU
 /// one, and an edit beneath a filter layer changes pixels as far as its filter reaches, past the
 /// edit's own bounds.
-pub fn has_filter_layers(doc: &Document) -> bool {
+pub fn has_filter_layers_inner(doc: &Document) -> bool {
     holds_filter(&doc.layers)
 }
 
