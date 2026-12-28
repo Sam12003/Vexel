@@ -3,12 +3,12 @@ use crate::PhotocraftApp;
 use crate::theme::Tokens;
 use photocraft_doc::{Adjustment, LayerContent};
 use serde_json::{Value, json};
-use photocraft_doc::graph::NodeGraph;
+use photocraft_doc::graph::{NodeGraph, NodeOp};
 use craft::imaging::ui::adjust::AdjustmentKind;
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 
 const BAR: f32 = 32.0;
-const SIDE: f32 = 220.0;
+const SIDE: f32 = 320.0;
 const NODE: Vec2 = Vec2::new(160.0, 54.0);
 /// Which folder of the add menu a node belongs in
 fn category_of(key: &str) -> &'static str {
@@ -17,6 +17,63 @@ fn category_of(key: &str) -> &'static str {
     if has(&["bright", "level", "curve", "exposure", "shadow", "clarity"]) { "Tone" }
     else if has(&["hue", "vibrance", "balance", "black", "photo", "mixer", "lookup", "selective", "gradient"]) { "Colour" }
     else { "Other" }
+}
+
+/// PhotoCraft's own adjustment controls, writing into a node's settings.
+fn node_editor(app: &mut PhotocraftApp, ui: &mut Ui, id: egui::Id, kind: &str, params: &mut Value) {
+    use crate::dialogs::adjust_editors::{self as editors, AdjustValue, EditorSetup, values};
+    use craft::behavior::EditEvent;
+    use craft::imaging::ui::adjust::{AdjustContext, AdjustDialogCx, LevelsClip, TonePicker};
+
+    if !editors::has_editor(kind) {
+        ui.label("No settings for this node");
+        return;
+    }
+    let mode = photocraft_doc::ColorMode::Rgb;
+    let vcx = values::ValueCx::new(mode, params.clone());
+    // Keep the editor's own value between frames, or a drag would be cut short
+    let held = ui.data_mut(|d| d.get_temp::<(Value, AdjustValue)>(id));
+    let mut value = match held {
+        Some((sent, v)) if sent == *params => v,
+        _ => match values::from_params(kind, params, &vcx) {
+            Ok(v) => v,
+            Err(e) => { ui.label(e); return; }
+        },
+    };
+    let space = photocraft_engine::adjust_params::default_space(mode);
+    let setup = EditorSetup {
+        channels: values::tone_channels(space, false, None),
+        gradients: if kind == "gradientMap" { editors::gradient_presets(app) } else { Vec::new() },
+        swatches: editors::swatches(app),
+        ..Default::default()
+    };
+    let dynamic = app.session.prefs().interface.dynamic_color_sliders;
+    let (mut channel, mut clipping): (usize, Option<LevelsClip>) =
+        ui.data_mut(|d| d.get_temp(id.with("view"))).unwrap_or((0, None));
+    let mut picker: Option<TonePicker> = None;
+    let out = {
+        let run = editors::editor(kind, setup);
+        let mut cx = AdjustDialogCx::new(AdjustContext::properties(dynamic).gray(false), &mut picker, &mut channel, &mut clipping);
+        ui.push_id(id, |ui| run(ui, &mut value, &mut cx)).inner
+    };
+    for event in out.edit {
+        match event {
+            EditEvent::Update { value: v, .. } => { *params = values::to_params(&v, &vcx, true); value = v; }
+            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => { *params = values::to_params(&after, &vcx, true); value = after; }
+            _ => {}
+        }
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(id.with("view"), (channel, clipping));
+        d.insert_temp(id, (params.clone(), value));
+    });
+}
+
+/// Distance from a point to a wire.
+fn distance_to(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1.0)).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
 }
 
 /// "brightnessContrast" -> "Brightness Contrast"
@@ -53,6 +110,8 @@ struct Graph {
     search: Option<(Pos2, Pos2)>, // (menu position on screen, new node position)
     query: String,
     add_at: Pos2,
+    shake: (f32, u32, f64), // last direction, turns, start time
+    shaken: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     saved: Option<Snapshot>,
@@ -66,7 +125,7 @@ impl Default for Graph {
     fn default() -> Self {
         Self { nodes: vec![node(Kind::Layer, "", pos2(40.0, 50.0)), node(Kind::Output, "Output", pos2(360.0, 50.0))],
                links: vec![(0, 1)], pan: Vec2::ZERO, zoom: 1.0, wire: None, selected: None, marked: Vec::new(), box_start: None, search: None, query: String::new(),
-               add_at: pos2(200.0, 120.0), undo: Vec::new(), redo: Vec::new(), saved: None, sent: None, sent_now: false,
+               add_at: pos2(200.0, 120.0), shake: (0.0, 0, 0.0), shaken: false, undo: Vec::new(), redo: Vec::new(), saved: None, sent: None, sent_now: false,
                last_doc: None, known: Vec::new() }
     }
 }
@@ -79,6 +138,33 @@ impl Graph {
         self.saved = Some(self.snapshot());
         self.selected = None;
         self.marked.clear();
+    }
+
+    /// Rebuild from the layer's saved graph. Positions aren't stored, so lay nodes out in a row.
+    fn load(&mut self, doc: &NodeGraph) {
+        self.links.clear();
+        for (i, n) in doc.nodes.iter().enumerate() {
+            while self.nodes.len() <= i {
+                self.nodes.push(node(Kind::Note, "Note", pos2(200.0, 150.0)));
+            }
+            if let NodeOp::Adjust(adj) = &n.op {
+                let debug = format!("{adj:?}");
+                let name = debug.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+                let mut chars = name.chars();
+                let key: String = chars.next().map(|f| f.to_lowercase().chain(chars).collect()).unwrap_or_default();
+                let mut params = photocraft_engine::adjust_params::to_params(adj);
+                if let Some(map) = params.as_object_mut() {
+                    for extra in ["masterValues", "colorizeValues", "source"] { map.remove(extra); }
+                }
+                self.nodes[i] = node(Kind::Effect, &pretty(&key), pos2(40.0 + i as f32 * 190.0 - 190.0, 50.0));
+                self.nodes[i].key = key;
+                self.nodes[i].params = params;
+            }
+            if let Some(from) = n.input { self.links.push((from, i)); }
+        }
+        if let Some(from) = doc.output { self.links.push((from, 1)); }
+        self.nodes[1].pos.x = 40.0 + self.nodes.len() as f32 * 190.0;
+        self.sent = Some(self.command().to_string());
     }
 
     /// What the layer is told: every node, plus what Output is wired to.
@@ -102,6 +188,23 @@ impl Graph {
         if !self.loops(from, to) {
             self.links.retain(|&(_, b)| b != to); // one wire per input
             self.links.push((from, to));
+        }
+    }
+
+    /// Puts node `i` into the wire from `a` to `b`.
+    fn insert(&mut self, i: usize, a: usize, b: usize) {
+        self.links.retain(|&(x, y)| !(x == a && y == b));
+        self.connect(a, i);
+        self.connect(i, b);
+    }
+
+    /// Takes node `i` out of the chain and joins its neighbours.
+    fn pull_out(&mut self, i: usize) {
+        let from = self.links.iter().find(|l| l.1 == i).map(|l| l.0);
+        let outputs: Vec<usize> = self.links.iter().filter(|l| l.0 == i).map(|l| l.1).collect();
+        self.links.retain(|&(a, b)| a != i && b != i);
+        if let Some(from) = from {
+            for to in outputs { self.connect(from, to); }
         }
     }
 
@@ -131,6 +234,15 @@ pub(crate) fn take_keys(ctx: &egui::Context) {
         if redo { Some(false) } else if i.consume_key(egui::Modifiers::COMMAND, Key::Z) { Some(true) } else { None }
     });
     if let Some(undo) = undo { ctx.data_mut(|d| d.insert_temp(egui::Id::new("vexel_undo"), undo)); }
+    // Delete / Backspace remove nodes, never the layer (unless you are typing)
+    if ctx.memory(|m| m.focused().is_none()) {
+        let delete = ctx.input_mut(|i| {
+            let a = i.consume_key(egui::Modifiers::NONE, Key::Delete);
+            let b = i.consume_key(egui::Modifiers::NONE, Key::Backspace);
+            a || b
+        });
+        if delete { ctx.data_mut(|d| d.insert_temp(egui::Id::new("vexel_delete"), true)); }
+    }
 }
 
 /// Draws the panel along the bottom of `room` and returns the space left above it.
@@ -167,7 +279,6 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     // A clipped adjustment only changes the layer directly below it
     let clipped = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.clipped);
     let mut set_clip: Option<bool> = None;
-    let mut commit: Option<(_, String, Value)> = None;
     let doc_graph: NodeGraph = st.active_layer.and_then(|id| st.doc.layer(id)).map(|l| l.nodes.clone()).unwrap_or_default();
     let mut new_kind: Option<String> = None;
 
@@ -175,6 +286,9 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     let mut g: Graph = ui.data_mut(|d| d.get_temp(graph_id)).unwrap_or_default();
     // The layer's graph changed. If we didn't do it (app undo / redo), bring the nodes back to match
     let ours = std::mem::take(&mut g.sent_now);
+    if g.last_doc.is_none() && !doc_graph.nodes.is_empty() {
+        g.load(&doc_graph); // a saved project: rebuild the nodes from the layer
+    }
     if g.last_doc.as_ref() != Some(&doc_graph) {
         if g.last_doc.is_none() || ours {
             let now = g.snapshot();
@@ -194,6 +308,15 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let now = g.snapshot();
             if undo { g.redo.push(now) } else { g.undo.push(now) }
             g.restore(step);
+        }
+    }
+    if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("vexel_delete"))).is_some() && !locked {
+        let mut doomed = g.marked.clone();
+        doomed.extend(g.selected);
+        doomed.sort_unstable_by(|a, b| b.cmp(a));
+        doomed.dedup();
+        for i in doomed {
+            if i > 1 && i < g.nodes.len() { g.delete(i); }
         }
     }
     // Selecting a different layer opens its graph
@@ -283,51 +406,33 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                         for name in &above_names { ui.small(name); }
                     }
                     Kind::Effect => {
-                        ui.strong(&n.name);
+                        ui.heading(&n.name);
+                        ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            if let Some(map) = n.params.as_object_mut() {
-                                for (key, value) in map {
-                                    if let Some(mut number) = value.as_f64() {
-                                        ui.label(pretty(key));
-                                        let speed = if ["gamma", "offset", "exposure"].contains(&key.as_str()) { 0.01 } else { 1.0 };
-                                        if ui.add(egui::DragValue::new(&mut number).speed(speed)).changed() { *value = json!(number); }
-                                    } else if let Some(mut on) = value.as_bool() {
-                                        if ui.checkbox(&mut on, pretty(key)).changed() { *value = json!(on); }
-                                    } else {
-                                        ui.weak(format!("{}: not editable yet", pretty(key)));
-                                    }
-                                }
-                            }
+                            ui.spacing_mut().slider_width = SIDE - 110.0;
+                            node_editor(app, ui, graph_id.with(("editor", i)), &n.key, &mut n.params);
+                            ui.separator();
                             delete = ui.button("Delete node").clicked();
                         });
                     }
                     Kind::Output => { ui.label("Final result"); }
                     Kind::Adjust => {
-                        let Some((id, _, rows)) = &adjust else { return };
+                        if adjust.is_none() { return; }
                         ui.label("Affects");
                         for (value, text) in [(true, "Only the layer below"), (false, "All layers below")] {
                             if ui.radio(clipped == value, text).clicked() && clipped != value { set_clip = Some(value); }
                         }
                         ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (key, value) in rows {
-                                let hold = egui::Id::new(("vexel_drag", id.0, key.as_str()));
-                                if let Some(number) = value.as_f64() {
-                                    let mut v = ui.data_mut(|d| d.get_temp::<f64>(hold)).unwrap_or(number);
-                                    let speed = if ["gamma", "offset", "exposure"].contains(&key.as_str()) { 0.01 } else { 1.0 };
-                                    ui.label(pretty(key));
-                                    let r = ui.add(egui::DragValue::new(&mut v).speed(speed));
-                                    if r.changed() { ui.data_mut(|d| d.insert_temp(hold, v)); }
-                                    // one history step: on release or after typing
-                                    if r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus()) {
-                                        if v != number { commit = Some((*id, key.clone(), json!(v))); }
-                                        ui.data_mut(|d| d.remove::<f64>(hold));
-                                    }
-                                } else if let Some(mut on) = value.as_bool() {
-                                    if ui.checkbox(&mut on, pretty(key)).changed() { commit = Some((*id, key.clone(), json!(on))); }
-                                } else {
-                                    ui.small(format!("{}: edit in Properties", pretty(key)));
+                            let found = app.session.active().and_then(|s| {
+                                let layer = s.doc.layer(s.active_layer?)?;
+                                match &layer.content {
+                                    LayerContent::Adjustment(adj) => Some((layer.id, adj.clone())),
+                                    _ => None,
                                 }
+                            });
+                            if let Some((id, adj)) = found {
+                                ui.push_id("vexel_layer_editor", |ui| crate::dialogs::adjust_editors::layer_editor(app, ui, id, &adj));
                             }
                         });
                     }
@@ -374,6 +479,30 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 if !g.marked.contains(&i) { g.marked = vec![i]; }
             }
             if body.secondary_clicked() { menu_at = pointer; }
+            // Shake a node (several quick left-right turns) to pull it out of the chain
+            if body.drag_started() { (g.shake, g.shaken) = ((0.0, 0, 0.0), false); }
+            if !locked && body.dragged() {
+                let dx = body.drag_delta().x;
+                if dx.abs() > 2.0 {
+                    let now = ui.input(|i| i.time);
+                    let (last, mut turns, mut start) = g.shake;
+                    if now - start > 0.8 { (turns, start) = (0, now); }
+                    if last != 0.0 && last != dx.signum() { turns += 1; }
+                    g.shake = (dx.signum(), turns, start);
+                    if turns >= 4 && !g.shaken {
+                        g.pull_out(i);
+                        g.shaken = true; // don't drop it straight back onto the wire
+                    }
+                }
+            }
+            let loose = !g.links.iter().any(|&(a, b)| a == i || b == i);
+            if !locked && body.drag_stopped() && !g.shaken && loose && kind == Kind::Effect {
+                let centre = rect.center();
+                let wire = g.links.iter().copied().find(|&(a, b)| {
+                    distance_to(centre, rect_of(g.nodes[a].pos).right_center(), rect_of(g.nodes[b].pos).left_center()) < 30.0 * z
+                });
+                if let Some((a, b)) = wire { g.insert(i, a, b); }
+            }
             if !locked && body.dragged() {
                 // Dragging one selected node moves them all
                 for &m in &g.marked { g.nodes[m].pos += body.drag_delta() / z; }
@@ -490,26 +619,37 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     }
 
     // The same command the Properties panel uses, so both always show the layer's values
-    if let Some((id, key, v)) = commit {
-        let mut params = serde_json::Map::new();
-        params.insert("layer".into(), json!(id.0));
-        params.insert(key, v);
-        if let Err(e) = app.run("layer.setAdjustment", params.into()) {
-            app.ui.status = e;
-            app.ui.status_error = true;
-        }
-        app.live_adjust = None;
-    }
-    // A node picked from the search becomes a real adjustment layer above the selected one
     if let Some(kind) = new_kind {
         let default = photocraft_engine::adjust_params::from_params(&kind, &json!({}), None, photocraft_color::ColorMode::Rgb)
             .map(photocraft_engine::adjust_params::image_adjustment);
         match default {
             Ok(adj) if adjust.is_none() => {
                 let at = g.add_at;
+                let selected = g.selected.filter(|&s| s < g.nodes.len() && !matches!(g.nodes[s].kind, Kind::Note | Kind::Above));
                 g.add(Kind::Effect, &pretty(&kind), at);
+                let new = g.nodes.len() - 1;
+                if let Some(s) = selected {
+                    // Output selected: go in before it. Otherwise after the selected node
+                    let wire = g.links.iter().copied().find(|&(a, b)| if s == 1 { b == 1 } else { a == s });
+                    match wire {
+                        Some((a, b)) => {
+                            let middle = (g.nodes[a].pos.to_vec2() + g.nodes[b].pos.to_vec2()) / 2.0;
+                            g.nodes[new].pos = pos2(middle.x, middle.y + 70.0);
+                            g.insert(new, a, b);
+                        }
+                        None if s != 1 => g.connect(s, new),
+                        None => g.connect(new, 1),
+                    }
+                }
                 if let Some(n) = g.nodes.last_mut() {
                     n.params = photocraft_engine::adjust_params::to_params(&adj);
+                    // Duplicates that would override the values the sliders edit
+                    if let Some(map) = n.params.as_object_mut() {
+                        for key in ["masterValues", "colorizeValues", "source"] { map.remove(key); }
+                    }
+                    if kind == "curves" && n.params.get("points").is_none() {
+                        if let Some(map) = n.params.as_object_mut() { map.insert("points".into(), json!([[0, 0], [255, 255]])); }
+                    }
                     n.key = kind;
                 }
             }

@@ -1,7 +1,7 @@
 //! VEXEL: the node graph stored on each layer.
 use crate::Adjustment;
 
-#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData)]
+#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub enum NodeOp {
     /// The layer's original pixels.
     Source,
@@ -10,7 +10,7 @@ pub enum NodeOp {
     Merge { opacity: f32 },
 }
 
-#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData)]
+#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub struct GraphNode {
     pub op: NodeOp,
     /// Index of the node feeding this one.
@@ -19,7 +19,7 @@ pub struct GraphNode {
     pub top: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, craft_ui_macros::PlainData)]
+#[derive(Clone, Debug, Default, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub struct NodeGraph {
     pub nodes: Vec<GraphNode>,
     /// The node connected to Output.

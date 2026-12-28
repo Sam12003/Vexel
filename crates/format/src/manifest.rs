@@ -228,6 +228,8 @@ pub struct FillCacheM {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerM {
+    #[serde(default)]
+    pub nodes: photocraft_doc::graph::NodeGraph,
     pub id: u64,
     pub name: String,
     pub visible: bool,

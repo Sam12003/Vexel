@@ -263,6 +263,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         excluded_channels: l.excluded_channels,
         blend_if: l.blend_if.clone(),
         advanced: l.advanced,
+        nodes: l.nodes.clone(),
         video: l.video.as_ref().map(|v| video_m(v, sink)),
         xmp: l.xmp.as_deref().map(str::to_string),
         // One with no variations, or showing one it doesn't have, would not load again: it is
@@ -706,7 +707,7 @@ impl Loader<'_> {
             clipped: m.clipped,
             mask,
             vector_mask: m.vector_mask.clone(),
-            nodes: Default::default(),
+            nodes: m.nodes.clone(),
             frame: frame.map(Box::new),
             effects: {
                 // A bundle saved before effects became canonical can hold them in add order; the
