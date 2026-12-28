@@ -3,12 +3,22 @@ use crate::PhotocraftApp;
 use crate::theme::Tokens;
 use photocraft_doc::{Adjustment, LayerContent};
 use serde_json::{Value, json};
+use photocraft_doc::graph::NodeGraph;
 use craft::imaging::ui::adjust::AdjustmentKind;
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 
 const BAR: f32 = 32.0;
 const SIDE: f32 = 220.0;
 const NODE: Vec2 = Vec2::new(160.0, 54.0);
+/// Which folder of the add menu a node belongs in
+fn category_of(key: &str) -> &'static str {
+    let key = key.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| key.contains(w));
+    if has(&["bright", "level", "curve", "exposure", "shadow", "clarity"]) { "Tone" }
+    else if has(&["hue", "vibrance", "balance", "black", "photo", "mixer", "lookup", "selective", "gradient"]) { "Colour" }
+    else { "Other" }
+}
+
 /// "brightnessContrast" -> "Brightness Contrast"
 fn pretty(key: &str) -> String {
     let mut out = String::new();
@@ -21,12 +31,13 @@ fn pretty(key: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Layer, Output, Note, Adjust, Above }
+enum Kind { Layer, Output, Note, Adjust, Above, Effect }
 
-#[derive(Clone)]
-struct Node { kind: Kind, name: String, pos: Pos2, value: f32 }
+#[derive(Clone, PartialEq)]
+struct Node { kind: Kind, name: String, pos: Pos2, key: String, params: Value }
+type Snapshot = (Vec<Node>, Vec<(usize, usize)>);
 
-fn node(kind: Kind, name: &str, pos: Pos2) -> Node { Node { kind, name: name.into(), pos, value: 0.0 } }
+fn node(kind: Kind, name: &str, pos: Pos2) -> Node { Node { kind, name: name.into(), pos, key: String::new(), params: Value::Null } }
 
 /// One graph per layer. Node 0 is the layer, node 1 is Output.
 #[derive(Clone)]
@@ -41,16 +52,48 @@ struct Graph {
     box_start: Option<Pos2>,
     search: Option<(Pos2, Pos2)>, // (menu position on screen, new node position)
     query: String,
+    add_at: Pos2,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    saved: Option<Snapshot>,
+    sent: Option<String>,
+    sent_now: bool,
+    last_doc: Option<NodeGraph>,
+    known: Vec<(NodeGraph, Snapshot)>, // to follow the app's own undo
 }
 
 impl Default for Graph {
     fn default() -> Self {
         Self { nodes: vec![node(Kind::Layer, "", pos2(40.0, 50.0)), node(Kind::Output, "Output", pos2(360.0, 50.0))],
-               links: vec![(0, 1)], pan: Vec2::ZERO, zoom: 1.0, wire: None, selected: None, marked: Vec::new(), box_start: None, search: None, query: String::new() }
+               links: vec![(0, 1)], pan: Vec2::ZERO, zoom: 1.0, wire: None, selected: None, marked: Vec::new(), box_start: None, search: None, query: String::new(),
+               add_at: pos2(200.0, 120.0), undo: Vec::new(), redo: Vec::new(), saved: None, sent: None, sent_now: false,
+               last_doc: None, known: Vec::new() }
     }
 }
 
 impl Graph {
+    fn snapshot(&self) -> Snapshot { (self.nodes.clone(), self.links.clone()) }
+
+    fn restore(&mut self, (nodes, links): Snapshot) {
+        (self.nodes, self.links) = (nodes, links);
+        self.saved = Some(self.snapshot());
+        self.selected = None;
+        self.marked.clear();
+    }
+
+    /// What the layer is told: every node, plus what Output is wired to.
+    fn command(&self) -> Value {
+        let from = |to: usize| self.links.iter().find(|&&(_, b)| b == to).map(|&(a, _)| a);
+        if !self.nodes.iter().any(|n| n.kind == Kind::Effect) && from(1) == Some(0) {
+            return json!({ "nodes": [] }); // a plain layer needs no graph
+        }
+        let nodes: Vec<Value> = self.nodes.iter().enumerate().map(|(i, n)| match n.kind {
+            Kind::Effect => json!({ "op": "adjust", "kind": n.key, "params": n.params, "input": from(i) }),
+            _ => json!({ "op": "source" }),
+        }).collect();
+        json!({ "nodes": nodes, "output": from(1) })
+    }
+
     fn loops(&self, from: usize, to: usize) -> bool {
         from == to || self.links.iter().any(|&(a, b)| b == from && self.loops(a, to))
     }
@@ -78,6 +121,16 @@ impl Graph {
         self.selected = None;
         self.marked.clear();
     }
+}
+
+/// Call before the app's shortcuts: with the pointer over the node panel, undo and redo belong to it.
+pub(crate) fn take_keys(ctx: &egui::Context) {
+    if !ctx.data_mut(|d| d.get_temp::<bool>(egui::Id::new("vexel_over"))).unwrap_or(false) { return; }
+    let undo = ctx.input_mut(|i| {
+        let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z) || i.consume_key(egui::Modifiers::COMMAND, Key::Y);
+        if redo { Some(false) } else if i.consume_key(egui::Modifiers::COMMAND, Key::Z) { Some(true) } else { None }
+    });
+    if let Some(undo) = undo { ctx.data_mut(|d| d.insert_temp(egui::Id::new("vexel_undo"), undo)); }
 }
 
 /// Draws the panel along the bottom of `room` and returns the space left above it.
@@ -115,10 +168,34 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     let clipped = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.clipped);
     let mut set_clip: Option<bool> = None;
     let mut commit: Option<(_, String, Value)> = None;
+    let doc_graph: NodeGraph = st.active_layer.and_then(|id| st.doc.layer(id)).map(|l| l.nodes.clone()).unwrap_or_default();
     let mut new_kind: Option<String> = None;
 
     let (mut open, mut height): (bool, f32) = ui.data_mut(|d| d.get_temp(panel_id)).unwrap_or((false, 280.0));
     let mut g: Graph = ui.data_mut(|d| d.get_temp(graph_id)).unwrap_or_default();
+    // The layer's graph changed. If we didn't do it (app undo / redo), bring the nodes back to match
+    let ours = std::mem::take(&mut g.sent_now);
+    if g.last_doc.as_ref() != Some(&doc_graph) {
+        if g.last_doc.is_none() || ours {
+            let now = g.snapshot();
+            g.known.push((doc_graph.clone(), now));
+            if g.known.len() > 100 { g.known.remove(0); }
+        } else if let Some(old) = g.known.iter().rev().find(|k| k.0 == doc_graph).map(|k| k.1.clone()) {
+            g.restore(old);
+            g.sent = Some(g.command().to_string());
+        }
+        g.last_doc = Some(doc_graph);
+    }
+    // Ctrl+Z / Ctrl+Y pressed over the node panel
+    let key_id = egui::Id::new("vexel_undo");
+    if let Some(undo) = ui.data_mut(|d| d.remove_temp::<bool>(key_id)) {
+        let step = if undo { g.undo.pop() } else { g.redo.pop() };
+        if let Some(step) = step {
+            let now = g.snapshot();
+            if undo { g.redo.push(now) } else { g.undo.push(now) }
+            g.restore(step);
+        }
+    }
     // Selecting a different layer opens its graph
     let last_id = panel_id.with("last");
     if ui.data_mut(|d| d.get_temp::<egui::Id>(last_id)) != Some(graph_id) {
@@ -146,6 +223,8 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
 
     height = height.min(room.height() - 150.0).max(140.0);
     let (above, panel) = room.split_top_bottom_at_y(room.bottom() - if open { height } else { BAR });
+    let over = ui.rect_contains_pointer(panel);
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("vexel_over"), over));
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(panel, 0.0, t.canvas);
 
@@ -202,6 +281,25 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     Kind::Above => {
                         ui.label("For reference only");
                         for name in &above_names { ui.small(name); }
+                    }
+                    Kind::Effect => {
+                        ui.strong(&n.name);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if let Some(map) = n.params.as_object_mut() {
+                                for (key, value) in map {
+                                    if let Some(mut number) = value.as_f64() {
+                                        ui.label(pretty(key));
+                                        let speed = if ["gamma", "offset", "exposure"].contains(&key.as_str()) { 0.01 } else { 1.0 };
+                                        if ui.add(egui::DragValue::new(&mut number).speed(speed)).changed() { *value = json!(number); }
+                                    } else if let Some(mut on) = value.as_bool() {
+                                        if ui.checkbox(&mut on, pretty(key)).changed() { *value = json!(on); }
+                                    } else {
+                                        ui.weak(format!("{}: not editable yet", pretty(key)));
+                                    }
+                                }
+                            }
+                            delete = ui.button("Delete node").clicked();
+                        });
                     }
                     Kind::Output => { ui.label("Final result"); }
                     Kind::Adjust => {
@@ -290,8 +388,14 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
 
             if kind != Kind::Layer { // input socket
                 let hit = Rect::from_center_size(rect.left_center(), Vec2::splat(18.0)).intersect(area);
-                let socket = ui.interact(hit, graph_id.with(("in", i)), Sense::click());
-                if !locked && socket.secondary_clicked() { g.links.retain(|&(_, b)| b != i); menu_at = None; }
+                let socket = ui.interact(hit, graph_id.with(("in", i)), Sense::click_and_drag());
+                if !locked && socket.drag_started() {
+                    if let Some(&(from, _)) = g.links.iter().find(|l| l.1 == i) {
+                        g.links.retain(|&(_, b)| b != i);
+                        g.wire = Some(from); // drop it elsewhere to rewire, or on nothing to unplug
+                    }
+                }
+                if !locked && (socket.clicked() || socket.secondary_clicked()) { g.links.retain(|&(_, b)| b != i); menu_at = None; }
                 if !locked && released && pointer.is_some_and(|p| hit.contains(p)) { target = Some(i); }
                 painter.circle_filled(rect.left_center(), 6.0 * z, t.accent);
             }
@@ -322,29 +426,61 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             g.search = Some((p, ((p - pan) / z).to_pos2()));
             g.query.clear();
         }
-        if let Some((screen, _)) = g.search {
+        if let Some((screen, at)) = g.search {
+            g.add_at = at;
             let mut chosen = false;
-            egui::Area::new(panel_id.with("search")).order(egui::Order::Foreground).fixed_pos(screen).constrain(true).show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+            let mut keep = true;
+            let mut window = egui::Window::new("Add Node").id(panel_id.with("search"))
+                .order(egui::Order::Foreground).collapsible(false).resizable(false).constrain(true).open(&mut keep);
+            // A right-click opens it above the pointer; after that you can drag it anywhere
+            let up = screen.y > ui.ctx().content_rect().center().y;
+            window = window.pivot(if up { Align2::LEFT_BOTTOM } else { Align2::LEFT_TOP });
+            if menu_at.is_some() { window = window.current_pos(screen); }
+            window.show(ui.ctx(), |ui| {
                     ui.set_width(200.0);
-                    let field = ui.add(egui::TextEdit::singleline(&mut g.query).hint_text("Search adjustments..."));
-                    if menu_at.is_some() { field.request_focus(); }
-                    let query = g.query.to_lowercase();
-                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for kind in AdjustmentKind::ALL {
-                            let key = kind.key().to_string();
-                            let name = pretty(&key);
-                            if !name.to_lowercase().contains(&query) { continue; }
-                            if ui.button(name).clicked() || (enter && !chosen) {
-                                new_kind = Some(key);
-                                chosen = true;
-                            }
+                    // Always focused, so typing never triggers tool shortcuts. Its box only shows once you type.
+                    let empty = g.query.is_empty();
+                    ui.scope(|ui| {
+                        if empty {
+                            let v = ui.visuals_mut();
+                            v.extreme_bg_color = Color32::TRANSPARENT;
+                            v.selection.stroke = Stroke::NONE;
+                            v.widgets.inactive.bg_stroke = Stroke::NONE;
+                            v.widgets.hovered.bg_stroke = Stroke::NONE;
                         }
+                        ui.add(egui::TextEdit::singleline(&mut g.query).hint_text("Type to search")).request_focus();
                     });
-                });
+                    if g.query.is_empty() {
+                        egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
+                            for category in ["Tone", "Colour", "Other"] {
+                                ui.collapsing(category, |ui| {
+                                    for kind in AdjustmentKind::ALL {
+                                        let key = kind.key().to_string();
+                                        if category_of(&key) == category && ui.button(pretty(&key)).clicked() {
+                                            new_kind = Some(key);
+                                            chosen = true;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    } else {
+                        let query = g.query.to_lowercase();
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
+                            for kind in AdjustmentKind::ALL {
+                                let key = kind.key().to_string();
+                                let name = pretty(&key);
+                                if !name.to_lowercase().contains(&query) { continue; }
+                                if ui.button(name).clicked() || (enter && !chosen) {
+                                    new_kind = Some(key);
+                                    chosen = true;
+                                }
+                            }
+                        });
+                    }
             });
-            if chosen || ui.input(|i| i.key_pressed(Key::Escape)) { g.search = None; }
+            if chosen || !keep || ui.input(|i| i.key_pressed(Key::Escape)) { g.search = None; }
         }
 
         // Resize: drag the top edge
@@ -366,15 +502,21 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     }
     // A node picked from the search becomes a real adjustment layer above the selected one
     if let Some(kind) = new_kind {
-        // Added onto an image (or a limited node): keep it to that image only
-        let limit = adjust.is_none() || clipped;
-        let mut result = app.run(&format!("layer.newAdjustmentLayer.{kind}"), json!({}));
-        if result.is_ok() && limit {
-            result = app.run("layer.createClippingMask", json!({}));
-        }
-        if let Err(e) = result {
-            app.ui.status = e;
-            app.ui.status_error = true;
+        let default = photocraft_engine::adjust_params::from_params(&kind, &json!({}), None, photocraft_color::ColorMode::Rgb)
+            .map(photocraft_engine::adjust_params::image_adjustment);
+        match default {
+            Ok(adj) if adjust.is_none() => {
+                let at = g.add_at;
+                g.add(Kind::Effect, &pretty(&kind), at);
+                if let Some(n) = g.nodes.last_mut() {
+                    n.params = photocraft_engine::adjust_params::to_params(&adj);
+                    n.key = kind;
+                }
+            }
+            _ => {
+                app.ui.status = "That node can't be added to this layer".into();
+                app.ui.status_error = true;
+            }
         }
     }
     if let (Some(limit), Some((id, _, _))) = (set_clip, &adjust) {
@@ -382,6 +524,30 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
         if let Err(e) = app.run(command, json!({ "layer": id.0 })) {
             app.ui.status = e;
             app.ui.status_error = true;
+        }
+    }
+
+    // After a gesture ends: remember it for undo, and tell the layer
+    if !ui.input(|i| i.pointer.any_down()) {
+        let now = g.snapshot();
+        if g.saved.as_ref() != Some(&now) {
+            if let Some(old) = g.saved.replace(now) {
+                g.undo.push(old);
+                g.redo.clear();
+            }
+        }
+        if adjust.is_none() && !locked {
+            let params = g.command();
+            let text = params.to_string();
+            let untouched = g.sent.is_none() && params["nodes"].as_array().is_some_and(Vec::is_empty);
+            if !untouched && g.sent.as_ref() != Some(&text) {
+                if let Err(e) = app.run("layer.setNodes", params) {
+                    app.ui.status = e;
+                    app.ui.status_error = true;
+                }
+                (g.sent, g.sent_now) = (Some(text), true);
+                ui.ctx().request_repaint();
+            }
         }
     }
 

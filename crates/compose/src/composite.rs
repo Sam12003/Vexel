@@ -627,10 +627,8 @@ fn composite_layer_plain_with<A: BufferAlloc>(
     // VEXEL: run this layer's own nodes on its pixels only
     if !layer.nodes.is_empty() && !matches!(layer.content, LayerContent::Group(_)) {
         
-        let Some(mut content) = render_content_with(layer, rect, cx, alloc)? else { return Ok(()) };
-        for adj in &layer.nodes {
-            cx.apply_layer_adjustment(layer.id, adj, &mut content);
-        }
+        let Some(source) = render_content_with(layer, rect, cx, alloc)? else { return Ok(()) };
+        let mut content = crate::node_graph::evaluate(layer, &source, cx, alloc)?;
         advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
         blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
         return Ok(());

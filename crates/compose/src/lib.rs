@@ -55,6 +55,7 @@ pub use advanced::advanced_active;
 pub use filter_layer::has_filter_layers;
 
 mod composite;
+mod node_graph;
 mod content;
 mod ctx;
 mod extents;

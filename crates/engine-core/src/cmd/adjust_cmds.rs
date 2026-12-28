@@ -1734,9 +1734,40 @@ macro_rules! spec {
     };
 }
 
+/// VEXEL: replaces a layer's node graph. One history step.
+fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
+    use photocraft_doc::graph::{GraphNode, NodeGraph, NodeOp};
+    let id = crate::commands::layer_param(s, p)?;
+    let index = |v: &Value| v.as_u64().map(|i| i as usize);
+    let mut graph = NodeGraph::default();
+    for n in p["nodes"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        let number = |key: &str, default: f64| n[key].as_f64().unwrap_or(default) as f32;
+        let op = match n["op"].as_str() {
+            Some("adjust") => {
+                let kind = n["kind"].as_str().unwrap_or_default();
+                let adj = crate::adjust_params::from_params(kind, &n["params"], None, photocraft_color::ColorMode::Rgb)
+                    .map(crate::adjust_params::image_adjustment)
+                    .map_err(|e| EngineError::Other(e.to_string()))?;
+                NodeOp::Adjust(adj)
+            }
+            Some("merge") => NodeOp::Merge { opacity: number("opacity", 1.0) },
+            _ => NodeOp::Source,
+        };
+        graph.nodes.push(GraphNode { op, input: index(&n["input"]), top: index(&n["top"]) });
+    }
+    graph.output = index(&p["output"]);
+    s.edit("Edit Layer Nodes", |doc, _| {
+        let layer = doc.layer_mut(id).ok_or_else(|| EngineError::Other("no such layer".into()))?;
+        layer.nodes = graph.clone();
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     let [save_shadows_highlights, load_shadows_highlights] = shadows_highlights_shh::specs();
     vec![
+        spec!("layer.setNodes", "Set Layer Nodes", [], r##"{"layer":id?,"nodes":[{"op":"source|adjust|merge","input":index?,"top":index?}],"output":index?}"##, has_doc, set_nodes),
         spec!(
             "image.adjustments.shadowsHighlights",
             "Shadows/Highlights…",

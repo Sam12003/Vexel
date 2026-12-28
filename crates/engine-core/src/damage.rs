@@ -147,6 +147,9 @@ pub(crate) fn layer_pixels_equal(a: &Layer, b: &Layer) -> bool {
 /// smart-object caches, fill cache) compared by `surf`; everything else compares exactly, before
 /// any surface, so `surf` sees a pair only when every scalar the compositor reads is equal.
 fn layer_pixels_cmp(a: &Layer, b: &Layer, surf: SurfaceCmp) -> bool {
+    if a.nodes != b.nodes {
+        return false; // VEXEL
+    }
     let Layer {
         id,
         name: _,
@@ -473,11 +476,24 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
 /// A document with a filter layer redraws everything for any change of pixels: the filter spreads
 /// a change beneath it as far as it reaches (#11408). A step that changes no pixels stays empty.
 pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
+    // VEXEL: a changed node graph changes the picture, so redraw everything
+    if nodes_changed(&a.layers, &b.layers) {
+        return None;
+    }
     let damage = layer_damage(a, b);
     if damage.is_some_and(|d| !d.is_empty()) && (photocraft_compose::has_filter_layers(a) || photocraft_compose::has_filter_layers(b)) {
         return None;
     }
     damage
+}
+
+/// VEXEL: did any layer's node graph change?
+fn nodes_changed(xs: &[Layer], ys: &[Layer]) -> bool {
+    xs.iter().any(|x| {
+        ys.iter().find(|y| y.id == x.id).is_some_and(|y| {
+            x.nodes != y.nodes || matches!((x.children(), y.children()), (Some(a), Some(b)) if nodes_changed(a, b))
+        })
+    })
 }
 
 /// [`step_damage`] by the layer walk alone.

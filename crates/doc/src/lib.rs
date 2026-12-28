@@ -14,6 +14,7 @@ pub mod analysis;
 pub mod blend_if;
 pub mod comps;
 pub mod effects;
+pub mod graph;
 pub mod frame;
 pub mod generative;
 pub mod import_conversion;
@@ -840,7 +841,7 @@ pub struct Layer {
     pub label: LabelColor,
     pub content: LayerContent,
     /// VEXEL: adjustment nodes applied to this layer only, in order.
-    pub nodes: Vec<Adjustment>,
+    pub nodes: graph::NodeGraph,
     /// Frame Tool container; its clipping outline and image have independent placements. Boxed:
     /// inline it grows every layer by 224 bytes, and deep documents recurse on small stacks.
     pub frame: Option<Box<Frame>>,
@@ -909,7 +910,7 @@ impl Layer {
             effects: Effects { enabled: true, ..Default::default() },
             label: LabelColor::None,
             content,
-            nodes: vec![Adjustment::Exposure { exposure: 10.0, offset: 0.0, gamma: 1.0 }],
+            nodes: Default::default(),
             frame: None,
             psd_blocks: Vec::new(),
             psd_id: None,

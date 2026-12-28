@@ -57,6 +57,7 @@ impl PhotocraftApp {
 
     /// Shared logic body. A wrapping host owns the final reset tail after its own work.
     pub fn logic_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::node_panel::take_keys(ctx);
         self.cap_frame_rate();
         // Shortcuts run in this phase: a pass whose input carries an injected step acts for the
         // automation client here too.
