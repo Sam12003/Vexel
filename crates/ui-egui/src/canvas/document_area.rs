@@ -26,9 +26,7 @@ pub fn document_area(app: &mut crate::PhotocraftApp, ui: &mut egui::Ui) {
     if !app.home_screen_up() {
         room = crate::node_panel::show(app, ui, room);
     }
-    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
-        document_area_inner(app, ui)
-    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| document_area_inner(app, ui));
 }
 
 /// The canvas panel with the tab strip and the document, or the Home screen; then drops layers dragged onto another

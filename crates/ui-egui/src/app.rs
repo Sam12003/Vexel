@@ -378,66 +378,87 @@ impl eframe::App for PhotocraftApp {
 
     /// Drain the platform's tablet reader (WinTab, Wayland) before the frame's input is processed.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Detect text editing before processing shortcuts.
+        let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some();
+        
+        // VEXEL: node editor input filtering.
+        crate::node_panel::filter_input(ctx, raw_input);
+        
         let frame_start = gpu_canvas::now_ms();
-        let brush_repeats = crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
-        self.framework_before_input_with_repeat(ctx, brush_repeats);
+        
+        if typing {
+            // No application shortcuts while editing text.
+            println!("{typing}");
+            self.framework_before_input_with_repeat(ctx, Default::default());
+        } else {
+            println!("{typing} no shortcuts");
+            let brush_repeats =
+                crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
+        
+            self.framework_before_input_with_repeat(ctx, brush_repeats);
+        }
+    
         #[cfg(not(target_arch = "wasm32"))]
         crate::text::installed_fonts::on_input(raw_input);
+    
         if let Some(tablet_poll) = self.services.tablet_poll.as_mut() {
             tablet_poll(ctx, raw_input);
         }
-        // After the tablet reader, which adds the pen's moves and presses.
+    
         #[cfg(not(target_arch = "wasm32"))]
         crate::perf_report::hold_input(self, raw_input);
-        // An undecorated window gets its caption back when the toolkit changes its flags
-        // (maximize, restore, …): take it off again before the frame is laid out (#2246).
+    
         if let Some(window_frame) = self.services.window_frame.as_mut() {
             window_frame();
         }
-        // Native menu clicks become the commands they fire (see `native_menu`).
+    
         native_menu::poll(self, ctx);
-        // Arrows on Layers panel rows a click focused move the layers, as on the canvas.
+    
         crate::panels::layers_arrows_to_tool(self, ctx, raw_input);
-        // The open tool preset picker's keys, before its list's key focus takes them (#19790).
         crate::panels::options_bar::tool_preset_picker_keys(self, ctx, raw_input);
-        // The press that may close a list of the Warp bar, before the list takes it (#27757).
         crate::transform_tool::note_press(ctx, raw_input);
-        // Another application can change the OS clipboard only while this window is away: probe it again on return.
+    
         let focus_id = egui::Id::unique("photocraft-window-was-focused");
         if raw_input.focused && !ctx.data(|d| d.get_temp::<bool>(focus_id)).unwrap_or(true) {
             crate::menus::clipboard_text_may_be_newer(self);
         }
         ctx.data_mut(|d| d.insert_temp(focus_id, raw_input.focused));
+    
         crate::canvas::paint_tool::note_editing(ctx);
-        let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some();
-        // A paste the performance report held back must not come back with its key's release.
+    
         if !shortcuts::measuring(self) {
-            shortcuts::clipboard_keys(ctx, typing, raw_input, &mut shortcuts::services_text_reader(&mut self.services));
+            shortcuts::clipboard_keys(
+                ctx,
+                typing,
+                raw_input,
+                &mut shortcuts::services_text_reader(&mut self.services),
+            );
         }
-        // After a click on a control the open text edit gets the keys back, before this frame's keys (#33033).
+    
         crate::type_tool::return_keyboard(self, ctx);
-        // The numeric keypad's Enter commits a type edit; the main Enter key types a line break (#15084).
         crate::type_tool::keypad_enter_commits(self, ctx, raw_input);
-        // Ctrl+Shift+Backspace and Ctrl+Shift+Delete do nothing while text is edited (#28596).
+    
         if self.ui.text_edit.is_some() && !self.dialog_open() {
             crate::type_tool::drop_ctrl_shift_deletes(ctx, raw_input);
         }
+    
         #[cfg(not(target_arch = "wasm32"))]
         self.withdraw_stale_input(ctx);
-        // The pen's barrel button is the right button (Windows Ink drops it; pen_barrel.rs).
+    
         if let Some(read) = self.services.pen_barrel.as_mut() {
             let input = read();
             let modifiers = crate::pen_barrel::batch_modifiers(raw_input, ctx.input(|i| i.modifiers));
-            // The runtime turns a pen press made with the button down into the tools' secondary press; the rewrite
-            // below leaves it only the Alt presses (pen_barrel.rs, #25086).
             stylus::StylusFeed::of(ctx).source().set_barrel(input.held || input.pressed);
             self.stylus.barrel.apply(input, &mut raw_input.events, modifiers);
         }
-        // A pen held still is no touch screen's press-and-hold right click (stylus.rs).
+    
         let pen_down = self.stylus.pen_contacts.observe(&raw_input.events);
         stylus::pen_hold_is_no_right_click(ctx, pen_down);
-        // The OS's moves.
-        let moves = raw_input.events.iter().filter(|e| matches!(e, egui::Event::PointerMoved(_))).count();
+    
+        let moves = raw_input.events.iter()
+            .filter(|e| matches!(e, egui::Event::PointerMoved(_)))
+            .count();
+    
         self.perf.stage.start(frame_start, moves);
     }
 

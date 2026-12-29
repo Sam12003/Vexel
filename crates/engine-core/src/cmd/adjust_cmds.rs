@@ -1751,9 +1751,10 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
                 NodeOp::Adjust(adj)
             }
             Some("merge") => NodeOp::Merge { opacity: number("opacity", 1.0) },
+            Some("toMask") => NodeOp::ToMask,
             _ => NodeOp::Source,
         };
-        graph.nodes.push(GraphNode { op, input: index(&n["input"]), top: index(&n["top"]) });
+        graph.nodes.push(GraphNode { op, input: index(&n["input"]), top: index(&n["top"]), mask: index(&n["mask"]), off: n["off"].as_bool().unwrap_or(false), note: n["note"].as_str().unwrap_or_default().to_string(), style: n["style"].as_str().unwrap_or_default().to_string(), group: n["group"].as_str().unwrap_or_default().to_string() });
     }
     graph.output = index(&p["output"]);
     s.edit("Edit Layer Nodes", |doc, _| {

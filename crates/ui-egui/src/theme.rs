@@ -274,6 +274,8 @@ pub struct Tokens {
     pub dark: bool,
     /// Window chrome (title bar, toolbars).
     pub chrome: Color32,
+    /// Darker window chrome (secondary bars and recessed toolbars).
+    pub chrome_dark: Color32,
     /// Canvas surround.
     pub canvas: Color32,
     /// Dock background (behind cards).
@@ -334,6 +336,7 @@ impl Tokens {
         Tokens {
             dark,
             chrome: c(ColorToken::SurfaceChrome),
+            chrome_dark: c(ColorToken::SurfaceBackground),
             canvas: c(ColorToken::SurfaceCanvas),
             dock: c(ColorToken::SurfaceBackground),
             card: c(ColorToken::SurfacePanel),
@@ -381,6 +384,7 @@ impl Tokens {
             Palette::ProMedium => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(83, 83, 83),
+                chrome_dark: Color32::from_rgb(65, 65, 65),
                 canvas: Color32::from_rgb(40, 40, 40),
                 dock: Color32::from_rgb(66, 66, 66),
                 card: Color32::from_rgb(83, 83, 83),
@@ -403,6 +407,7 @@ impl Tokens {
             Palette::ProLightGray => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(184, 184, 184),
+                chrome_dark: Color32::from_rgb(170, 170, 170),
                 canvas: Color32::from_rgb(108, 108, 108),
                 dock: Color32::from_rgb(163, 163, 163),
                 card: Color32::from_rgb(184, 184, 184),
@@ -427,6 +432,7 @@ impl Tokens {
             Palette::ProLight => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(240, 240, 240),
+                chrome_dark: Color32::from_rgb(226, 226, 226),
                 canvas: Color32::from_rgb(147, 147, 147),
                 dock: Color32::from_rgb(219, 219, 219),
                 card: Color32::from_rgb(240, 240, 240),
@@ -450,6 +456,7 @@ impl Tokens {
             Palette::Pro => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(38, 38, 38),
+                chrome_dark: Color32::from_rgb(28, 28, 28),
                 canvas: Color32::from_rgb(25, 25, 25),
                 dock: Color32::from_rgb(38, 38, 38),
                 card: Color32::from_rgb(50, 50, 50),
@@ -488,6 +495,7 @@ impl Tokens {
             Palette::Studio => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(20, 20, 21),
+                chrome_dark: Color32::from_rgb(14, 14, 15),
                 canvas: Color32::from_rgb(14, 14, 15),
                 dock: Color32::from_rgb(17, 17, 18),
                 card: Color32::from_rgb(26, 26, 28),
@@ -528,6 +536,7 @@ impl Tokens {
             Palette::StudioLight => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(246, 246, 248),
+                chrome_dark: Color32::from_rgb(232, 232, 236),
                 canvas: Color32::from_rgb(226, 226, 230),
                 dock: Color32::from_rgb(240, 240, 243),
                 card: Color32::from_rgb(252, 252, 253),
@@ -566,6 +575,7 @@ impl Tokens {
             Palette::Classic => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(212, 208, 200),
+                chrome_dark: Color32::from_rgb(192, 188, 180),
                 canvas: Color32::from_rgb(128, 128, 128),
                 dock: Color32::from_rgb(212, 208, 200),
                 card: Color32::from_rgb(212, 208, 200),
@@ -607,6 +617,7 @@ impl Tokens {
             Palette::Adwaita => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::WHITE,
+                chrome_dark: Color32::from_rgb(242, 242, 244),
                 canvas: Color32::from_rgb(222, 222, 223),
                 dock: Color32::from_rgb(235, 235, 237),
                 card: Color32::WHITE,
@@ -645,6 +656,7 @@ impl Tokens {
             Palette::AdwaitaDark => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(46, 46, 50),
+                chrome_dark: Color32::from_rgb(36, 36, 40),
                 canvas: Color32::from_rgb(29, 29, 32),
                 dock: Color32::from_rgb(34, 34, 38),
                 card: Color32::from_rgb(54, 54, 58),
@@ -689,6 +701,7 @@ impl Tokens {
             Palette::BreezeLight => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(219, 222, 226),
+                chrome_dark: Color32::from_rgb(203, 208, 213),
                 canvas: Color32::from_rgb(219, 222, 226),
                 dock: Color32::from_rgb(224, 227, 231),
                 card: Color32::from_rgb(236, 238, 241),
@@ -737,6 +750,7 @@ impl Tokens {
             Palette::BreezeDark => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(38, 42, 48),
+                chrome_dark: Color32::from_rgb(29, 33, 38),
                 canvas: Color32::from_rgb(17, 20, 24),
                 dock: Color32::from_rgb(26, 29, 34),
                 card: Color32::from_rgb(29, 33, 38),
@@ -778,6 +792,7 @@ impl Tokens {
             Palette::SoftDark => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(58, 58, 68),
+                chrome_dark: Color32::from_rgb(14, 14, 15),
                 canvas: Color32::from_rgb(40, 40, 48),
                 dock: Color32::from_rgb(47, 47, 56),
                 card: Color32::from_rgb(54, 54, 64),
@@ -818,6 +833,7 @@ impl Tokens {
             Palette::SoftLight => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(232, 230, 236),
+                chrome_dark: Color32::from_rgb(14, 14, 15),
                 canvas: Color32::from_rgb(218, 216, 224),
                 dock: Color32::from_rgb(226, 224, 231),
                 card: Color32::from_rgb(240, 238, 243),
@@ -859,6 +875,7 @@ impl Tokens {
             Palette::SolarizedDark => Tokens {
                 dark: kind.is_dark(),
                 chrome: Color32::from_rgb(7, 54, 66),
+                chrome_dark: Color32::from_rgb(14, 14, 15),
                 canvas: Color32::from_rgb(0, 43, 54),
                 dock: Color32::from_rgb(0, 37, 47),
                 card: Color32::from_rgb(7, 54, 66),

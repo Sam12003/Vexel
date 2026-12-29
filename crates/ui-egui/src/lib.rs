@@ -31,7 +31,6 @@ macro_rules! tl_en {
 }
 mod agent_panel;
 pub(crate) mod automation_preview;
-mod node_panel;
 mod brush_mode_menu;
 pub mod canvas;
 mod channel_titles;
@@ -49,6 +48,7 @@ pub mod frame_stages;
 pub mod gpu_memo;
 pub mod gpu_status;
 mod haptics;
+mod node_panel;
 #[cfg(windows)]
 pub mod update_file_claims;
 #[cfg(all(test, not(target_arch = "wasm32")))]

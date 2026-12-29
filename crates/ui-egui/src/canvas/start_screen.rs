@@ -23,7 +23,7 @@ mod vexel_home;
 pub(super) fn start_screen(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     vexel_home::show(app, ui);
     return;
-    
+
     let ctx = ui.ctx().clone();
     let show_recent = !cfg!(target_arch = "wasm32") && app.session.prefs().interface.show_home_recent_files;
     let cap = app.recent_cap();

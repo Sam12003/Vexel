@@ -43,8 +43,29 @@ fn run<A: BufferAlloc>(
         (_, None) => alloc.filled(source.rect, [0.0; 4])?,
     };
     match &node.op {
+        _ if node.off => {}
         NodeOp::Source => {}
-        NodeOp::Adjust(adj) => cx.apply_layer_adjustment(layer.id, adj, &mut result),
+        NodeOp::Adjust(adj) => match node.mask {
+            None => cx.apply_layer_adjustment(layer.id, adj, &mut result),
+            Some(from) => {
+                let mask = run(from, layer, source, cx, alloc, done, visiting)?;
+                let before = alloc.clone(&result)?;
+                cx.apply_layer_adjustment(layer.id, adj, &mut result);
+                // Blend between untouched and adjusted by the mask
+                for ((out, old), m) in result.px.iter_mut().zip(&before.px).zip(&mask.px) {
+                    let amount = m[0].clamp(0.0, 1.0) * m[3];
+                    for (o, b) in out.iter_mut().zip(old) {
+                        *o = b + (*o - b) * amount;
+                    }
+                }
+            }
+        },
+        NodeOp::ToMask => {
+            for p in &mut result.px {
+                let grey = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                *p = [grey, grey, grey, p[3]];
+            }
+        }
         NodeOp::Merge { opacity } => {
             if let Some(from) = node.top {
                 let top = run(from, layer, source, cx, alloc, done, visiting)?;

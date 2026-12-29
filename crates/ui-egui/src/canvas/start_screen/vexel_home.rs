@@ -2,7 +2,7 @@
 use crate::PhotocraftApp;
 use craft::ui::contract::Bind;
 use craft::ui::shell::{RecentRows, StartAction, StartScreen};
-use egui::{vec2, Align2, Button, Color32, Rect, RichText, Stroke, StrokeKind, Ui, UiBuilder};
+use egui::{Align2, Button, Color32, Rect, RichText, Stroke, StrokeKind, Ui, UiBuilder, vec2};
 
 // Neutral palette: change these four to recolour the page
 const NAVY: Color32 = Color32::from_rgb(25, 25, 25);
@@ -17,8 +17,9 @@ fn theme(ui: &mut Ui) {
     v.extreme_bg_color = NAVY;
     (v.panel_fill, v.window_fill, v.faint_bg_color) = (NAVY, PANEL, PANEL);
     let w = &mut v.widgets;
-    for (state, fill) in [(&mut w.noninteractive, PANEL), (&mut w.inactive, FIELD), (&mut w.open, FIELD),
-                          (&mut w.hovered, BLUE.gamma_multiply(0.6)), (&mut w.active, BLUE)] {
+    for (state, fill) in
+        [(&mut w.noninteractive, PANEL), (&mut w.inactive, FIELD), (&mut w.open, FIELD), (&mut w.hovered, BLUE.gamma_multiply(0.6)), (&mut w.active, BLUE)]
+    {
         (state.bg_fill, state.weak_bg_fill, state.bg_stroke.color) = (fill, fill, FIELD);
     }
     *ui.visuals_mut() = v;
@@ -28,14 +29,41 @@ const FILE: &str = "vexel_presets.txt";
 const UNITS: [&str; 4] = ["px", "in", "cm", "mm"];
 
 #[derive(Clone, Copy, PartialEq, Default)]
-enum Tab { #[default] Home, Recent, Import }
+enum Tab {
+    #[default]
+    Home,
+    Recent,
+    Import,
+}
 
 #[derive(Clone)]
-struct Preset { name: String, w: u32, h: u32, ppi: u32 }
+struct Preset {
+    name: String,
+    w: u32,
+    h: u32,
+    ppi: u32,
+}
 
 #[derive(Clone, Default)]
-struct State { tab: Tab, open: bool, name: String, vector: bool, w: u32, h: u32, ppi: u32,
-    unit: usize, color: [u8; 3], mode: usize, depth: u8, fill: usize, artboard: bool, saved: Vec<Preset>, loaded: bool, message: String, hide_presets: bool }
+struct State {
+    tab: Tab,
+    open: bool,
+    name: String,
+    vector: bool,
+    w: u32,
+    h: u32,
+    ppi: u32,
+    unit: usize,
+    color: [u8; 3],
+    mode: usize,
+    depth: u8,
+    fill: usize,
+    artboard: bool,
+    saved: Vec<Preset>,
+    loaded: bool,
+    message: String,
+    hide_presets: bool,
+}
 
 impl State {
     fn start(&mut self, p: &Preset) {
@@ -46,25 +74,34 @@ impl State {
     }
 }
 
-fn preset(name: &str, w: u32, h: u32, ppi: u32) -> Preset { Preset { name: name.into(), w, h, ppi } }
+fn preset(name: &str, w: u32, h: u32, ppi: u32) -> Preset {
+    Preset { name: name.into(), w, h, ppi }
+}
 
 fn built_in() -> Vec<Preset> {
-    vec![preset("Photo", 1920, 1080, 300), preset("Print A4", 2480, 3508, 300),
-         preset("Web", 1280, 720, 72), preset("Social", 1080, 1080, 72)]
+    vec![preset("Photo", 1920, 1080, 300), preset("Print A4", 2480, 3508, 300), preset("Web", 1280, 720, 72), preset("Social", 1080, 1080, 72)]
 }
 
 fn load() -> Vec<Preset> {
-    std::fs::read_to_string(FILE).unwrap_or_default().lines().filter_map(|line| {
-        let p: Vec<&str> = line.split('|').collect();
-        if p.len() != 4 { return None; }
-        Some(preset(p[0], p[1].parse().ok()?, p[2].parse().ok()?, p[3].parse().ok()?))
-    }).collect()
+    std::fs::read_to_string(FILE)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split('|').collect();
+            if p.len() != 4 {
+                return None;
+            }
+            Some(preset(p[0], p[1].parse().ok()?, p[2].parse().ok()?, p[3].parse().ok()?))
+        })
+        .collect()
 }
 
 pub(super) fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
     let id = egui::Id::new("vexel_home");
     let mut s: State = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-    if !s.loaded { (s.saved, s.loaded) = (load(), true); }
+    if !s.loaded {
+        (s.saved, s.loaded) = (load(), true);
+    }
     let area = ui.max_rect();
     theme(ui);
     ui.painter().rect_filled(area, 0.0, NAVY);
@@ -107,7 +144,9 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                     for p in built_in().into_iter().chain(s.saved.clone()) {
                         let r = card(ui, &p, false, vec2(190.0, 150.0));
-                        if r.clicked() { s.start(&p); }
+                        if r.clicked() {
+                            s.start(&p);
+                        }
                         delete_menu(&r, &mut s, &p.name);
                     }
                 });
@@ -116,15 +155,25 @@ pub(super) fn show(app: &mut PhotocraftApp, ui: &mut Ui) {
             if s.tab != Tab::Import {
                 ui.heading("Recent documents");
                 let size = vec2(ui.available_width(), if s.tab == Tab::Recent { main.height() - 40.0 } else { 420.0 });
-                ui.allocate_ui(size, |ui| { if recent(app, ui) { new = true; } });
+                ui.allocate_ui(size, |ui| {
+                    if recent(app, ui) {
+                        new = true;
+                    }
+                });
             }
         });
     });
 
-    if new { s.start(&preset("Untitled", 1920, 1080, 300)); }
-    if s.open { window(app, ui.ctx(), &mut s); }
+    if new {
+        s.start(&preset("Untitled", 1920, 1080, 300));
+    }
+    if s.open {
+        window(app, ui.ctx(), &mut s);
+    }
     ui.data_mut(|d| d.insert_temp(id, s));
-    if import { crate::home_recent_ui::act(app, &StartAction::Open); }
+    if import {
+        crate::home_recent_ui::act(app, &StartAction::Open);
+    }
 }
 
 /// PhotoCraft's own recent list, so only real files are shown.
@@ -181,12 +230,16 @@ fn size_box(ui: &mut Ui, px: &mut u32, per: f32) {
 }
 
 fn delete_menu(card: &egui::Response, s: &mut State, name: &str) {
-    if !s.saved.iter().any(|p| p.name == name) { return; } // built-in presets stay
+    if !s.saved.iter().any(|p| p.name == name) {
+        return;
+    } // built-in presets stay
     card.context_menu(|ui| {
         if ui.button("Delete preset").clicked() {
             s.saved.retain(|p| p.name != name);
             let text: String = s.saved.iter().map(|p| format!("{}|{}|{}|{}\n", p.name, p.w, p.h, p.ppi)).collect();
-            if let Err(e) = std::fs::write(FILE, text) { s.message = e.to_string(); }
+            if let Err(e) = std::fs::write(FILE, text) {
+                s.message = e.to_string();
+            }
             ui.close();
         }
     });
@@ -228,20 +281,31 @@ fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
     });
     // Layer 2: the window, above the sheet. Drag it by its title bar.
     let mut open = true;
-    egui::Window::new("New Document").open(&mut open).order(egui::Order::Foreground)
-        .collapsible(false).resizable(false).frame(frame)
-        .pivot(Align2::CENTER_CENTER).default_pos(screen.center())
+    egui::Window::new("New Document")
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .frame(frame)
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(screen.center())
         .show(ctx, |ui| {
             theme(ui);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     let toggle = if s.hide_presets { "»" } else { "« Hide presets" };
-                    if ui.button(toggle).clicked() { s.hide_presets = !s.hide_presets; }
-                    if s.hide_presets { return; }
+                    if ui.button(toggle).clicked() {
+                        s.hide_presets = !s.hide_presets;
+                    }
+                    if s.hide_presets {
+                        return;
+                    }
                     egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                         for p in built_in().into_iter().chain(s.saved.clone()) {
                             let r = card(ui, &p, s.name == p.name, vec2(170.0, 130.0));
-                            if r.clicked() { s.start(&p); }
+                            if r.clicked() {
+                                s.start(&p);
+                            }
                             delete_menu(&r, s, &p.name);
                         }
                     });
@@ -269,7 +333,9 @@ fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
                     size_box(ui, &mut s.h, per);
                     ui.end_row();
                     ui.label("Orientation");
-                    if ui.button("Rotate").clicked() { std::mem::swap(&mut s.w, &mut s.h); }
+                    if ui.button("Rotate").clicked() {
+                        std::mem::swap(&mut s.w, &mut s.h);
+                    }
                     ui.end_row();
                     ui.label("Artboard");
                     ui.checkbox(&mut s.artboard, "");
@@ -287,10 +353,16 @@ fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
                     ui.label("Background");
                     ui.horizontal(|ui| {
                         if dropdown(ui, "fill", 150.0, &mut s.fill, &FILLS) {
-                            if s.fill == 0 { s.color = [255; 3]; }
-                            if s.fill == 1 { s.color = [0; 3]; }
+                            if s.fill == 0 {
+                                s.color = [255; 3];
+                            }
+                            if s.fill == 1 {
+                                s.color = [0; 3];
+                            }
                         }
-                        if ui.color_edit_button_srgb(&mut s.color).changed() { s.fill = 3; }
+                        if ui.color_edit_button_srgb(&mut s.color).changed() {
+                            s.fill = 3;
+                        }
                     });
                     ui.end_row();
                     ui.label("Colour profile");
@@ -315,19 +387,26 @@ fn window(app: &mut PhotocraftApp, ctx: &egui::Context, s: &mut State) {
                         });
                         close = ui.add(Button::new("Close").min_size(vec2(126.0, 40.0))).clicked();
                     });
-                    if s.vector { ui.label("Vector is coming later."); }
+                    if s.vector {
+                        ui.label("Vector is coming later.");
+                    }
                     if ui.button("Save as new preset").clicked() {
                         let name = s.name.replace(['|', '\n'], " ");
                         s.saved.retain(|p| p.name != name);
                         s.saved.push(preset(&name, s.w, s.h, s.ppi));
                         let text: String = s.saved.iter().map(|p| format!("{}|{}|{}|{}\n", p.name, p.w, p.h, p.ppi)).collect();
-                        s.message = match std::fs::write(FILE, text) { Ok(()) => "Preset saved".into(), Err(e) => e.to_string() };
+                        s.message = match std::fs::write(FILE, text) {
+                            Ok(()) => "Preset saved".into(),
+                            Err(e) => e.to_string(),
+                        };
                     }
                     ui.label(&s.message);
                 });
             });
         });
-    if close || !open { s.open = false; }
+    if close || !open {
+        s.open = false;
+    }
     if create {
         let [r, g, b] = s.color;
         let background = match s.fill {

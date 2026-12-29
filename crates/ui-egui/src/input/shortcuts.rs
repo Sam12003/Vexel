@@ -405,11 +405,18 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
 pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let fired = std::mem::take(&mut app.framework.fired);
     let declined = std::mem::take(&mut app.framework.declined);
+
     if crate::screen_picker::busy(app) {
         return;
     }
-    crate::shortcut_dispatch::run_fired(app, ctx, &fired);
-    crate::shortcut_dispatch::report_declined(app, ctx, &declined);
+
+    let typing = ctx.text_edit_focused() || app.ui.text_edit.is_some();
+
+    if !typing {
+        crate::shortcut_dispatch::run_fired(app, ctx, &fired);
+        crate::shortcut_dispatch::report_declined(app, ctx, &declined);
+    }
+    
     // An edit that ended by a command (a Commit chord pressed in a document window) leaves no editor with the keyboard.
     if app.ui.text_edit.is_none() {
         crate::type_tool::clear_editor_keyboard(ctx);
