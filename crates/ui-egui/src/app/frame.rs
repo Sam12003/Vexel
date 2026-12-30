@@ -333,7 +333,14 @@ impl PhotocraftApp {
                 smart_svg_ui::host(app, &ui.ctx().clone());
             })
             .show(ui, self);
-        self.ui.view.screen_mode = mode;
+
+        // VEXEL: while typing, ignore screen mode changes (the F key)
+        let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some();
+
+        if !typing {
+            self.ui.view.screen_mode = mode;
+        }
+        
         // A grip drop moved the options bar. The grip of a docked bar is disabled under Lock Workspace, so the writer's
         // refusal of an undock under the lock has nothing to tell.
         if options_place != self.workspaces.options_place {
