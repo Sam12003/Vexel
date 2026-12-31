@@ -17,6 +17,10 @@ use crate::commands::CommandSpec;
 use crate::select_mask_edits;
 use crate::{EngineError, Result, Session};
 
+// VEXEL: the neural model, with the old method as a fallback
+#[path = "neural_select.rs"]
+mod neural_select;
+
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document open".into())
 }
@@ -421,7 +425,11 @@ pub fn sampled_target(doc: &Document, layer: Option<LayerId>, all_layers: bool) 
 /// sampling `layer` (or the composite). Pure, so the UI can run it on a worker thread while the
 /// pointer hovers; `select.object` with `"point"` commits the same result.
 pub fn find_object(doc: &Document, layer: Option<LayerId>, all_layers: bool, x: f32, y: f32) -> Option<Region> {
-    with_doc_sampler(doc, layer, all_layers, |smp, doc| grabcut::object_at(smp, doc.bounds(), x, y, grabcut::OBJECT_AT_WORK_PX))
+    with_doc_sampler(doc, layer, all_layers, |smp, doc| {
+        // VEXEL: model first, old method if the pointer is not on a detected object
+        neural_select::object_at(smp, doc.bounds(), x, y)
+            .or_else(|| grabcut::object_at(smp, doc.bounds(), x, y, grabcut::OBJECT_AT_WORK_PX))
+    })
 }
 
 /// The Adjustment Brush's "Choose an object" (#17619, #20044): the object at document point
@@ -1202,7 +1210,9 @@ fn object_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     check_sampled_pixels(&d.doc, d.active_layer, all_layers, rect)?;
     let canvas = d.doc.bounds();
-    let found = find_object_in_rect(&d.doc, d.active_layer, all_layers, rect);
+    // VEXEL: try the model on the dragged area first
+    let found = with_doc_sampler(&d.doc, d.active_layer, all_layers, |smp, doc| neural_select::find_in_rect(smp, doc.bounds(), rect))
+        .or_else(|| find_object_in_rect(&d.doc, d.active_layer, all_layers, rect));
     apply(s, "Object Selection", object_edge(canvas, p, found.as_ref()).as_deref(), mode(p, "replace"))
 }
 
@@ -1243,7 +1253,11 @@ fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
         c.region.clone()
     } else {
         let doc = std::sync::Arc::clone(&d.doc);
-        let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, doc| subject::select_subject(smp, doc.bounds())).map(std::sync::Arc::new);
+        let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, doc| {
+            // VEXEL: model first, old method if the model is not available
+            neural_select::find(smp, doc.bounds()).or_else(|| subject::select_subject(smp, doc.bounds()))
+        })
+        .map(std::sync::Arc::new);
         *s.slot_or_default_mut::<SubjectCache>() = SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
         region
     };
