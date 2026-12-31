@@ -19,7 +19,13 @@ use crate::{EngineError, Result, Session};
 
 // VEXEL: the neural model, with the old method as a fallback
 #[path = "neural_select.rs"]
-mod neural_select;
+pub(crate) mod neural_select;
+
+/// Current native AI-selection progress, exposed to the UI without exposing the model runtime.
+/// The worker updates this value while the UI polls it during repaint.
+pub fn neural_select_progress() -> Option<(f32, &'static str)> {
+    neural_select::progress().map(|progress| (progress.fraction, progress.label))
+}
 
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no document open".into())
@@ -482,6 +488,13 @@ pub const ALL_OBJECTS_GRID: i32 = 12;
 /// on a transparent pixel, or of the colour of a point that found nothing (the background) looks
 /// nothing up. Pure, for a worker thread like [`find_object`].
 pub fn find_all_objects(doc: &Document, layer: Option<LayerId>, all_layers: bool) -> Vec<Region> {
+    // VEXEL: ask the model first. The old grid search is only a fallback.
+    let from_model = with_doc_sampler(doc, layer, all_layers, |smp, doc| neural_select::all_objects(smp, doc.bounds()));
+
+    if !from_model.is_empty() {
+        return from_model;
+    }
+
     with_doc_sampler(doc, layer, all_layers, |smp, doc| {
         let canvas = doc.bounds();
         let mut found: Vec<Region> = Vec::new();
@@ -1473,6 +1486,9 @@ macro_rules! spec {
 
 /// Smart selection command specs.
 pub fn specs() -> Vec<CommandSpec> {
+    // VEXEL: load the model in the background while the app starts
+    neural_select::warm_up();
+
     vec![
         spec!(
             "select.quick",

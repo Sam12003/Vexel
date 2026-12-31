@@ -409,10 +409,8 @@ impl eframe::App for PhotocraftApp {
         
         if typing {
             // No application shortcuts while editing text.
-            println!("{typing}");
             self.framework_before_input_with_repeat(ctx, Default::default());
         } else {
-            println!("{typing} no shortcuts");
             let brush_repeats =
                 crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
         
