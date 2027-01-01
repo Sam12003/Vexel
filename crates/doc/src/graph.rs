@@ -1,6 +1,10 @@
 //! VEXEL: the node graph stored on each layer.
 use crate::Adjustment;
 
+/// Stride used to encode RGB Split's selected output in a graph connection.
+/// A plain node reference is `index`; Red, Green and Blue are `index + stride * 1..=3`.
+pub const OUTPUT_CHANNEL_STRIDE: usize = 10_000;
+
 #[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub enum NodeOp {
     /// The layer's original pixels.
@@ -8,14 +12,32 @@ pub enum NodeOp {
     Adjust(Adjustment),
     /// Puts `top` over `input`.
     Merge { opacity: f32 },
-    /// Turns its input into a black and white mask.
+    /// Turns its input into a black and white mask signal.
+    /// This is intended for mask sockets and therefore exposes a Mask output.
     ToMask,
+    /// Converts the input image to grayscale while keeping it an Image output.
+    BlackWhite,
+    /// Move, rotate (degrees) and scale about the centre of a `width` x `height` canvas.
+    Transform { x: f32, y: f32, angle: f32, scale: f32, width: f32, height: f32 },
+    /// One colour channel as grey: 0 red, 1 green, 2 blue.
+    Channel { channel: usize },
+    /// Exposes the incoming image as three independently selectable channel outputs.
+    RgbSplit,
+    /// Black to white between two points, in document pixels. Has no input.
+    Gradient { x0: f32, y0: f32, x1: f32, y1: f32, radial: bool },
+    /// Blur the input with a selectable kernel: fast, gaussian, or box.
+    Blur { radius: f32, mode: String, quality: u8 },
+    /// Procedural image generator. `kind` selects the texture algorithm.
+    Texture { kind: String, scale: f32, seed: u32, z: f32 },
+    /// Invert node, invert the input image.
+    Invert,
 }
 
 #[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub struct GraphNode {
     pub op: NodeOp,
-    /// Index of the node feeding this one.
+    /// Encoded reference to the node feeding this one. Plain references are node indices;
+    /// RGB Split channel references include `OUTPUT_CHANNEL_STRIDE` in the high digits.
     pub input: Option<usize>,
     /// Second input, used by Merge.
     pub top: Option<usize>,
@@ -39,13 +61,20 @@ pub struct GraphNode {
 #[derive(Clone, Debug, Default, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub struct NodeGraph {
     pub nodes: Vec<GraphNode>,
-    /// The node connected to Output.
+    /// Encoded node reference connected to the Image input on Output.
     pub output: Option<usize>,
+    /// Optional encoded node reference connected to the Mask input on Output.
+    /// `default` keeps older project files compatible.
+    #[serde(default)]
+    pub output_mask: Option<usize>,
 }
 
 impl NodeGraph {
     /// Nothing to run (no graph, or the layer wired straight to Output): draw the layer as normal.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() || (self.output == Some(0) && matches!(self.nodes.first(), Some(n) if n.op == NodeOp::Source))
+        (self.nodes.is_empty() && self.output_mask.is_none())
+            || (self.output == Some(0)
+                && self.output_mask.is_none()
+                && matches!(self.nodes.first(), Some(n) if n.op == NodeOp::Source))
     }
 }

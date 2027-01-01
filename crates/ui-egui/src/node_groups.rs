@@ -1,4 +1,8 @@
 //! Groups (including groups inside groups), keyboard handling and the radial menu.
+//!
+//! Keep node-type-specific rendering and properties in `node_panel.rs`. This module
+//! should remain focused on graph organisation and editor interactions so new node
+//! implementations do not need to duplicate group, shortcut, or menu behaviour.
 
 use super::{Graph, Kind, node_size};
 use egui::{Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Ui, Vec2, vec2};
@@ -345,8 +349,18 @@ impl Graph {
 
         // (label, can be used). The first is the top half, the second the bottom half.
         let items = [
-            (toggle, self.nodes[i].kind == Kind::Effect),
+            (toggle, matches!(
+                self.nodes[i].kind,
+                Kind::Effect
+                    | Kind::Transform
+                    | Kind::Channel
+                    | Kind::RgbSplit
+                    | Kind::ToMask
+                    | Kind::BlackWhite
+                    | Kind::Gradient
+            )),
             ("Remove from\ngroup", self.nodes[i].group.is_some()),
+            (if self.view == Some(i) { "Stop\nviewing" } else { "View" }, !matches!(self.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)),
         ];
 
         let mut chosen = None;
@@ -365,13 +379,16 @@ impl Graph {
 
                 for (index, (label, available)) in items.iter().enumerate() {
                     // Angles go clockwise; -90 degrees points up.
-                    let middle = -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::PI;
+                    let slice = std::f32::consts::TAU / items.len() as f32;
+                    let middle = -std::f32::consts::FRAC_PI_2 + index as f32 * slice;
 
                     let hovered = *available
                         && pointer.is_some_and(|p| {
                             let v = p - centre;
-                            let top_half = v.y < 0.0;
-                            (INNER..=OUTER).contains(&v.length()) && top_half == (index == 0)
+                            // How far the pointer's angle is from the middle of this slice
+                            let turn = (v.y.atan2(v.x) - middle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                                - std::f32::consts::PI;
+                            (INNER..=OUTER).contains(&v.length()) && turn.abs() <= slice / 2.0
                         });
 
                     let fill = if hovered {
@@ -383,8 +400,8 @@ impl Graph {
                     // Build the half ring from small four-cornered pieces.
                     let steps = 32;
                     let gap = 0.03;
-                    let start = middle - std::f32::consts::FRAC_PI_2 + gap;
-                    let size = (std::f32::consts::PI - gap * 2.0) / steps as f32;
+                    let start = middle - slice / 2.0 + gap;
+                    let size = (slice - gap * 2.0) / steps as f32;
 
                     for step in 0..steps {
                         let a = start + step as f32 * size;
@@ -411,7 +428,8 @@ impl Graph {
 
         match chosen {
             Some(0) => self.nodes[i].off = !self.nodes[i].off,
-            Some(_) => self.leave_group(i),
+            Some(1) => self.leave_group(i),
+            Some(_) => self.view = if self.view == Some(i) { None } else { Some(i) },
             None => {}
         }
 

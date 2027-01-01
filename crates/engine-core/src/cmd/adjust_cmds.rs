@@ -1842,6 +1842,7 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
     let mut graph = NodeGraph::default();
     for n in p["nodes"].as_array().map(Vec::as_slice).unwrap_or_default() {
         let number = |key: &str, default: f64| n[key].as_f64().unwrap_or(default) as f32;
+        let u8_number = |key: &str, default: u8| {n[key].as_f64().unwrap_or(default as f64) as u8};
         let op = match n["op"].as_str() {
             Some("adjust") => {
                 let kind = n["kind"].as_str().unwrap_or_default();
@@ -1850,13 +1851,59 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
                     .map_err(|e| EngineError::Other(e.to_string()))?;
                 NodeOp::Adjust(adj)
             }
-            Some("merge") => NodeOp::Merge { opacity: number("opacity", 1.0) },
+            Some("merge") => NodeOp::Merge {
+                opacity: number("opacity", 1.0),
+            },
             Some("toMask") => NodeOp::ToMask,
+            Some("blackWhite") => NodeOp::BlackWhite,
+            Some("transform") => NodeOp::Transform {
+                x: number("x", 0.0),
+                y: number("y", 0.0),
+                angle: number("angle", 0.0),
+                scale: number("scale", 1.0),
+                width: number("width", 0.0),
+                height: number("height", 0.0),
+            },
+            Some("channel") => NodeOp::Channel {
+                channel: n["channel"].as_u64().unwrap_or(0) as usize,
+            },
+            Some("rgbSplit") => NodeOp::RgbSplit,
+            Some("gradient") => NodeOp::Gradient {
+                x0: number("x0", 0.0),
+                y0: number("y0", 0.0),
+                x1: number("x1", 1.0),
+                y1: number("y1", 0.0),
+                radial: n["radial"].as_bool().unwrap_or(false),
+            },
+            Some("blur") => NodeOp::Blur {
+                radius: number("radius", 8.0).clamp(0.0, 100.0),
+                mode: n["mode"].as_str().unwrap_or("gaussian").to_string(),
+                quality: u8_number("quality", 2).clamp(1, 3),
+            },
+            Some("texture") => NodeOp::Texture {
+                kind: n["kind"].as_str().unwrap_or("perlin").to_string(),
+                scale: number("scale", 32.0).clamp(0.001, 10000.0),
+                seed: n["seed"].as_u64().unwrap_or(1) as u32,
+                z: number("z", 0.0),
+            },
+            Some("invert") => NodeOp::Invert,
             _ => NodeOp::Source,
         };
-        graph.nodes.push(GraphNode { op, input: index(&n["input"]), top: index(&n["top"]), mask: index(&n["mask"]), off: n["off"].as_bool().unwrap_or(false), note: n["note"].as_str().unwrap_or_default().to_string(), style: n["style"].as_str().unwrap_or_default().to_string(), group: n["group"].as_str().unwrap_or_default().to_string() });
+        // Keep this mapping in sync with `Graph::command()` in node_panel.rs.
+        // New node kinds must be parsed above and must preserve their input/mask links here.
+        graph.nodes.push(GraphNode {
+            op,
+            input: index(&n["input"]),
+            top: index(&n["top"]),
+            mask: index(&n["mask"]),
+            off: n["off"].as_bool().unwrap_or(false),
+            note: n["note"].as_str().unwrap_or_default().to_string(),
+            style: n["style"].as_str().unwrap_or_default().to_string(),
+            group: n["group"].as_str().unwrap_or_default().to_string(),
+        });
     }
     graph.output = index(&p["output"]);
+    graph.output_mask = index(&p["output_mask"]);
     s.edit("Edit Layer Nodes", |doc, _| {
         let layer = doc.layer_mut(id).ok_or_else(|| EngineError::Other("no such layer".into()))?;
         layer.nodes = graph.clone();
@@ -1868,7 +1915,7 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     let [save_shadows_highlights, load_shadows_highlights] = shadows_highlights_shh::specs();
     vec![
-        spec!("layer.setNodes", "Set Layer Nodes", [], r##"{"layer":id?,"nodes":[{"op":"source|adjust|merge","input":index?,"top":index?}],"output":index?}"##, has_doc, set_nodes),
+        spec!("layer.setNodes", "Set Layer Nodes", [], r##"{"layer":id?,"nodes":[{"op":"source|adjust|merge|toMask|blackWhite|transform|channel|rgbSplit|gradient","input":index?,"top":index?,"mask":index?}],"output":index?,"output_mask":index?}"##, has_doc, set_nodes),
         spec!(
             "image.adjustments.shadowsHighlights",
             "Shadows/Highlights…",

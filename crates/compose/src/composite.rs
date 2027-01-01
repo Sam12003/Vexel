@@ -624,11 +624,17 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         return blend_adjusted_with(layer, clipped, adjusted, mv, backdrop, cx, alloc);
     }
 
-    // VEXEL: run this layer's own nodes on its pixels only
+    // VEXEL: run this layer's own nodes on its pixels only.
+    // `node_graph::evaluate` also applies the optional Output mask before this result
+    // reaches the normal layer blend path, so opacity/blend mode remain consistent.
     if !layer.nodes.is_empty() && !matches!(layer.content, LayerContent::Group(_)) {
         
-        let Some(source) = render_content_with(layer, rect, cx, alloc)? else { return Ok(()) };
-        let mut content = crate::node_graph::evaluate(layer, &source, cx, alloc)?;
+        // Transform needs the whole canvas, then we cut back to this piece
+        let area = crate::node_graph::work_area(layer, rect);
+        let Some(source) = render_content_with(layer, area, cx, alloc)? else { return Ok(()) };
+        let result = crate::node_graph::evaluate(layer, &source, cx, alloc)?;
+        let mut content = crate::node_graph::crop(result, rect, alloc)?;
+
         advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
         blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
         return Ok(());
