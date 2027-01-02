@@ -40,8 +40,120 @@ pub enum NodeOp {
         #[serde(default)]
         settings: TextureSettings,
     },
+    /// Normalized UV coordinates for the current 2D document canvas.
+    TextureCoordinate {
+        #[serde(default = "default_coordinate")]
+        coordinate: String,
+    },
+    /// Affine transform of a normalized coordinate input (RG channels).
+    Mapping {
+        x: f32,
+        y: f32,
+        rotation: f32,
+        scale_x: f32,
+        scale_y: f32,
+        aspect_ratio: f32,
+    },
+    /// Maps the input luminance through an editable colour ramp.
+    ColorRamp {
+        #[serde(default)]
+        settings: ColorRampSettings,
+    },
     /// Invert node, invert the input image.
     Invert,
+}
+
+fn default_coordinate() -> String {
+    "uv".into()
+}
+
+/// Colour stops and interpolation for a Color Ramp node.
+#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ColorRampSettings {
+    /// Sorted by position when evaluated; input accepts any order.
+    pub stops: Vec<ColorRampStop>,
+    /// linear, constant or smooth.
+    pub interpolation: String,
+    pub reverse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
+pub struct ColorRampStop {
+    pub position: f32,
+    /// Linear RGBA components in 0..=1.
+    pub color: [f32; 4],
+}
+
+impl Default for ColorRampSettings {
+    fn default() -> Self {
+        Self {
+            stops: vec![
+                ColorRampStop { position: 0.0, color: [0.0, 0.0, 0.0, 1.0] },
+                ColorRampStop { position: 1.0, color: [1.0, 1.0, 1.0, 1.0] },
+            ],
+            interpolation: "linear".into(),
+            reverse: false,
+        }
+    }
+}
+
+impl ColorRampSettings {
+    /// Normalize, clamp and sort stops once for per-pixel sampling.
+    pub fn prepare_stops(&self) -> Vec<(f32, [f32; 4])> {
+        let fallback = Self::default();
+        let source = if self.stops.is_empty() { &fallback.stops } else { &self.stops };
+        let mut stops: Vec<(f32, [f32; 4])> = source
+            .iter()
+            .map(|stop| {
+                let p = if stop.position.is_finite() { stop.position.clamp(0.0, 1.0) } else { 0.0 };
+                let c = std::array::from_fn(|i| if stop.color[i].is_finite() { stop.color[i].clamp(0.0, 1.0) } else { 0.0 });
+                (p, c)
+            })
+            .collect();
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        stops
+    }
+
+    /// Sample an already prepared stop list. Used by the evaluator so a ramp is sorted once
+    /// per node evaluation instead of once per pixel.
+    pub fn sample_prepared(&self, mut t: f32, stops: &[(f32, [f32; 4])]) -> [f32; 4] {
+        if stops.is_empty() {
+            return self.sample_prepared(t, &Self::default().prepare_stops());
+        }
+        if !t.is_finite() {
+            t = 0.0;
+        }
+        t = t.clamp(0.0, 1.0);
+        if self.reverse {
+            t = 1.0 - t;
+        }
+        if stops.len() == 1 {
+            return stops[0].1;
+        }
+        let mode = self.interpolation.as_str();
+        if mode == "constant" {
+            return stops.iter().take_while(|(p, _)| *p <= t).last().unwrap_or(&stops[0]).1;
+        }
+        let right = stops.iter().position(|(p, _)| *p > t);
+        let Some(right) = right else { return stops[stops.len() - 1].1 };
+        if right == 0 {
+            return stops[0].1;
+        }
+        let (p0, c0) = stops[right - 1];
+        let (p1, c1) = stops[right];
+        let mut u = if (p1 - p0).abs() < f32::EPSILON { 1.0 } else { (t - p0) / (p1 - p0) };
+        if mode == "smooth" {
+            u = u * u * (3.0 - 2.0 * u);
+        }
+        std::array::from_fn(|i| c0[i] + (c1[i] - c0[i]) * u)
+    }
+
+    /// Sample the ramp at normalized input luminance. Invalid values and an empty stop list
+    /// fall back to a deterministic black-to-white ramp.
+    pub fn sample(&self, t: f32) -> [f32; 4] {
+        self.sample_prepared(t, &self.prepare_stops())
+    }
 }
 
 /// The fine controls shared by the procedural textures.
@@ -132,5 +244,85 @@ impl NodeGraph {
             || (self.output == Some(0)
                 && self.output_mask.is_none()
                 && matches!(self.nodes.first(), Some(n) if n.op == NodeOp::Source))
+    }
+}
+
+#[cfg(test)]
+mod color_ramp_tests {
+    use super::{ColorRampSettings, ColorRampStop};
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-5, "{a} != {b}");
+    }
+
+    #[test]
+    fn default_ramp_maps_endpoints_and_midpoint() {
+        let ramp = ColorRampSettings::default();
+        assert_eq!(ramp.sample(0.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ramp.sample(1.0), [1.0, 1.0, 1.0, 1.0]);
+        let mid = ramp.sample(0.5);
+        close(mid[0], 0.5);
+        close(mid[3], 1.0);
+    }
+
+    #[test]
+    fn custom_stops_interpolate_linear_constant_and_smooth() {
+        let mut ramp = ColorRampSettings::default();
+        ramp.stops = vec![
+            ColorRampStop { position: 0.0, color: [1.0, 0.0, 0.0, 1.0] },
+            ColorRampStop { position: 0.5, color: [0.0, 1.0, 0.0, 1.0] },
+            ColorRampStop { position: 1.0, color: [0.0, 0.0, 1.0, 1.0] },
+        ];
+        let linear = ramp.sample(0.25);
+        close(linear[0], 0.5);
+        close(linear[1], 0.5);
+        ramp.interpolation = "constant".into();
+        assert_eq!(ramp.sample(0.49), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ramp.sample(0.5), [0.0, 1.0, 0.0, 1.0]);
+        ramp.interpolation = "smooth".into();
+        let smooth = ramp.sample(0.125);
+        close(smooth[0], 0.84375);
+        close(smooth[1], 0.15625);
+    }
+
+    #[test]
+    fn reverse_and_out_of_range_inputs_are_stable() {
+        let mut ramp = ColorRampSettings::default();
+        ramp.reverse = true;
+        assert_eq!(ramp.sample(-4.0), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(ramp.sample(9.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ramp.sample(f32::NAN), [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn empty_or_invalid_stops_fall_back_safely() {
+        let mut ramp = ColorRampSettings { stops: Vec::new(), ..ColorRampSettings::default() };
+        assert_eq!(ramp.sample(0.5), [0.5, 0.5, 0.5, 1.0]);
+        ramp.stops = vec![ColorRampStop { position: f32::NAN, color: [f32::NAN, 2.0, -1.0, 0.5] }];
+        let value = ramp.sample(0.7);
+        assert_eq!(value, [0.0, 1.0, 0.0, 0.5]);
+    }
+}
+
+#[cfg(test)]
+mod coordinate_node_serialization_tests {
+    use super::NodeOp;
+
+    #[test]
+    fn texture_coordinate_and_mapping_round_trip_all_settings() {
+        let coordinate = NodeOp::TextureCoordinate { coordinate: "uv".into() };
+        let decoded: NodeOp = serde_json::from_str(&serde_json::to_string(&coordinate).unwrap()).unwrap();
+        assert_eq!(decoded, coordinate);
+
+        let mapping = NodeOp::Mapping {
+            x: 0.25,
+            y: -0.5,
+            rotation: 30.0,
+            scale_x: 2.0,
+            scale_y: 0.5,
+            aspect_ratio: 1.5,
+        };
+        let decoded: NodeOp = serde_json::from_str(&serde_json::to_string(&mapping).unwrap()).unwrap();
+        assert_eq!(decoded, mapping);
     }
 }

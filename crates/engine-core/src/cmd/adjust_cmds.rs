@@ -1903,6 +1903,20 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
                     edges: n["edges"].as_bool().unwrap_or(false),
                 },
             },
+            Some("textureCoordinate") => NodeOp::TextureCoordinate {
+                coordinate: n["coordinate"].as_str().unwrap_or("uv").to_string(),
+            },
+            Some("mapping") => NodeOp::Mapping {
+                x: number("x", 0.0).clamp(-100.0, 100.0),
+                y: number("y", 0.0).clamp(-100.0, 100.0),
+                rotation: number("rotation", 0.0),
+                scale_x: number("scale_x", 1.0).clamp(0.001, 10000.0),
+                scale_y: number("scale_y", 1.0).clamp(0.001, 10000.0),
+                aspect_ratio: number("aspect_ratio", 1.0).clamp(0.001, 10000.0),
+            },
+            Some("colorRamp") => NodeOp::ColorRamp {
+                settings: serde_json::from_value(n["settings"].clone()).unwrap_or_default(),
+            },
             Some("invert") => NodeOp::Invert,
             _ => NodeOp::Source,
         };

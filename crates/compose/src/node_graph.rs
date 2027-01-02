@@ -191,6 +191,8 @@ fn run<A: BufferAlloc>(
             let rect = result.rect;
             let width = rect.width() as usize;
             let scale = scale.max(0.001);
+            let coordinate_input = node.input.is_some_and(|from| coordinate_source(from, layer));
+            let coordinates = coordinate_input.then(|| alloc.clone(&result)).transpose()?;
             fn hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
                 let mut n = (x as u32).wrapping_mul(0x8da6_b343)
                     ^ (y as u32).wrapping_mul(0xd816_3841)
@@ -243,9 +245,21 @@ fn run<A: BufferAlloc>(
             };
 
             for (index, pixel) in result.px.iter_mut().enumerate() {
-                // 1. Where is this pixel in the texture? Move, rotate, then scale.
-                let dx = (rect.x0 + (index % width.max(1)) as i32) as f32 - s.x;
-                let dy = (rect.y0 + (index / width.max(1)) as i32) as f32 - s.y;
+                // 1. Where is this pixel in the texture? A connected coordinate branch
+                // supplies normalized UV; otherwise retain the original document-pixel lookup.
+                let (doc_x, doc_y) = match &coordinates {
+                    Some(buffer) => {
+                        let coordinate = buffer.px[index];
+                        let [x, y] = document_from_uv([coordinate[0], coordinate[1]], cx.canvas);
+                        (x, y)
+                    }
+                    None => (
+                        (rect.x0 + (index % width.max(1)) as i32) as f32,
+                        (rect.y0 + (index / width.max(1)) as i32) as f32,
+                    ),
+                };
+                let dx = doc_x - s.x;
+                let dy = doc_y - s.y;
                 let mut x = (dx * cos + dy * sin) / (scale * stretch);
                 let mut y = (dy * cos - dx * sin) / scale;
 
@@ -316,6 +330,35 @@ fn run<A: BufferAlloc>(
             }
         }
 
+        NodeOp::TextureCoordinate { .. } => {
+            let rect = result.rect;
+            let row = rect.width().max(1) as usize;
+            for (index, pixel) in result.px.iter_mut().enumerate() {
+                let x = rect.x0 + (index % row) as i32;
+                let y = rect.y0 + (index / row) as i32;
+                let [u, v] = uv_at_pixel(x, y, cx.canvas);
+                *pixel = [u, v, 0.0, 1.0];
+            }
+        }
+        NodeOp::Mapping { x, y, rotation, scale_x, scale_y, aspect_ratio } => {
+            if node.input.is_some() {
+                for pixel in &mut result.px {
+                    let [u, v] = map_coordinate(
+                        [pixel[0], pixel[1]], *x, *y, *rotation, *scale_x, *scale_y, *aspect_ratio,
+                    );
+                    *pixel = [u, v, 0.0, 1.0];
+                }
+            }
+        }
+        NodeOp::ColorRamp { settings } => {
+            let stops = settings.prepare_stops();
+            for pixel in &mut result.px {
+                let luminance = 0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2];
+                let output = settings.sample_prepared(luminance, &stops);
+                let input_alpha = pixel[3];
+                *pixel = [output[0], output[1], output[2], output[3] * input_alpha];
+            }
+        }
         NodeOp::Invert => {
             for pixel in &mut result.px {
                 pixel[0] = 1.0 - pixel[0];
@@ -406,6 +449,54 @@ fn blur_pass(input: &Buffer, output: &mut Buffer, weights: &[f32], step: (i32, i
     });
 }
 
+fn uv_at_pixel(x: i32, y: i32, canvas: photocraft_geom::Rect) -> [f32; 2] {
+    let width = canvas.width().max(1) as f32;
+    let height = canvas.height().max(1) as f32;
+    [
+        (x as f32 + 0.5 - canvas.x0 as f32) / width,
+        (y as f32 + 0.5 - canvas.y0 as f32) / height,
+    ]
+}
+
+fn document_from_uv(uv: [f32; 2], canvas: photocraft_geom::Rect) -> [f32; 2] {
+    let width = canvas.width().max(1) as f32;
+    let height = canvas.height().max(1) as f32;
+    [
+        canvas.x0 as f32 + uv[0] * width - 0.5,
+        canvas.y0 as f32 + uv[1] * height - 0.5,
+    ]
+}
+
+fn map_coordinate(
+    uv: [f32; 2],
+    x: f32,
+    y: f32,
+    rotation: f32,
+    scale_x: f32,
+    scale_y: f32,
+    aspect_ratio: f32,
+) -> [f32; 2] {
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let dx = (uv[0] - 0.5) * scale_x * aspect_ratio;
+    let dy = (uv[1] - 0.5) * scale_y;
+    let mapped_x = dx * cos - dy * sin;
+    let mapped_y = dx * sin + dy * cos;
+    [0.5 + mapped_x + x, 0.5 + mapped_y + y]
+}
+
+/// Whether a connection carries packed normalized coordinate data (R = u, G = v).
+/// Only coordinate nodes and mappings qualify, so ordinary image inputs keep the texture's
+/// original document-space mapping.
+fn coordinate_source(reference: usize, layer: &Layer) -> bool {
+    if reference / OUTPUT_CHANNEL_STRIDE != 0 {
+        return false;
+    }
+    matches!(
+        layer.nodes.nodes.get(reference % OUTPUT_CHANNEL_STRIDE).map(|node| &node.op),
+        Some(NodeOp::TextureCoordinate { .. } | NodeOp::Mapping { .. })
+    )
+}
+
 /// Works out which pixels we must prepare to draw one piece (`rect`) of the canvas.
 ///
 /// Before, a Transform made every piece prepare the WHOLE canvas. Now we only add
@@ -488,4 +579,62 @@ pub(crate) fn crop<A: BufferAlloc>(picture: Buffer, rect: photocraft_geom::Rect,
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::{document_from_uv, map_coordinate, uv_at_pixel};
+    use photocraft_geom::Rect;
+
+    fn close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-5, "expected {expected}, got {actual}");
+    }
+
+    #[test]
+    fn uv_uses_absolute_canvas_pixels_across_tiles() {
+        let canvas = Rect::new(100, 200, 300, 400);
+        let left = uv_at_pixel(149, 249, canvas);
+        let right = uv_at_pixel(150, 249, canvas);
+        close(left[0], 49.5 / 200.0);
+        close(left[1], 49.5 / 200.0);
+        close(right[0] - left[0], 1.0 / 200.0);
+        close(right[1], left[1]);
+        let corner = uv_at_pixel(299, 399, canvas);
+        close(corner[0], 199.5 / 200.0);
+        close(corner[1], 199.5 / 200.0);
+    }
+
+    #[test]
+    fn connected_identity_coordinates_round_trip_document_pixels() {
+        let canvas = Rect::new(100, 200, 300, 400);
+        for (x, y) in [(100, 200), (149, 249), (299, 399)] {
+            let uv = uv_at_pixel(x, y, canvas);
+            let reconstructed = document_from_uv(uv, canvas);
+            close(reconstructed[0], x as f32);
+            close(reconstructed[1], y as f32);
+        }
+    }
+
+    #[test]
+    fn mapping_identity_offset_scale_aspect_and_rotation() {
+        let identity = map_coordinate([0.2, 0.8], 0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
+        close(identity[0], 0.2);
+        close(identity[1], 0.8);
+
+        let offset = map_coordinate([0.5, 0.5], 0.25, -0.5, 0.0, 1.0, 1.0, 1.0);
+        close(offset[0], 0.75);
+        close(offset[1], 0.0);
+
+        let scaled = map_coordinate([1.0, 1.0], 0.0, 0.0, 0.0, 2.0, 0.5, 1.0);
+        close(scaled[0], 1.5);
+        close(scaled[1], 0.75);
+
+        let rotated = map_coordinate([1.0, 0.5], 0.0, 0.0, 90.0, 1.0, 1.0, 1.0);
+        close(rotated[0], 0.5);
+        close(rotated[1], 1.0);
+
+        let aspect = map_coordinate([1.0, 0.5], 0.0, 0.0, 0.0, 1.0, 1.0, 2.0);
+        close(aspect[0], 1.5);
+        close(aspect[1], 0.5);
+    }
 }

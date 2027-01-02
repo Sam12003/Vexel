@@ -215,6 +215,9 @@ enum Kind {
     Gradient,
     Blur,
     Texture,
+    TextureCoordinate,
+    Mapping,
+    ColorRamp,
     Invert,
     Transform,
     Channel,
@@ -382,6 +385,24 @@ impl Graph {
                 self.nodes[i].params = params;
             }
 
+            if let NodeOp::TextureCoordinate { ref coordinate } = n.op {
+                self.nodes[i] = node(Kind::TextureCoordinate, "Texture Coordinate", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
+                self.nodes[i].params = json!({ "coordinate": coordinate });
+            }
+
+            if let NodeOp::Mapping { x, y, rotation, scale_x, scale_y, aspect_ratio } = n.op {
+                self.nodes[i] = node(Kind::Mapping, "Mapping", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
+                self.nodes[i].params = json!({
+                    "x": x, "y": y, "rotation": rotation,
+                    "scale_x": scale_x, "scale_y": scale_y, "aspect_ratio": aspect_ratio
+                });
+            }
+
+            if let NodeOp::ColorRamp { ref settings } = n.op {
+                self.nodes[i] = node(Kind::ColorRamp, "Color Ramp", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
+                self.nodes[i].params = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+            }
+
             if matches!(n.op, NodeOp::Invert) {
                 self.nodes[i] = node(Kind::Invert, "Invert", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
             }
@@ -421,6 +442,9 @@ impl Graph {
                     | Kind::Gradient
                     | Kind::Blur
                     | Kind::Texture
+                    | Kind::TextureCoordinate
+                    | Kind::Mapping
+                    | Kind::ColorRamp
                     | Kind::Invert
                     | Kind::Transform
                     | Kind::Channel
@@ -471,6 +495,29 @@ impl Graph {
                     entry["off"] = json!(n.off);
                     entry
                 }
+                Kind::TextureCoordinate => json!({
+                    "op": "textureCoordinate",
+                    "coordinate": n.params["coordinate"],
+                    "off": n.off,
+                }),
+                Kind::Mapping => json!({
+                    "op": "mapping",
+                    "x": n.params["x"],
+                    "y": n.params["y"],
+                    "rotation": n.params["rotation"],
+                    "scale_x": n.params["scale_x"],
+                    "scale_y": n.params["scale_y"],
+                    "aspect_ratio": n.params["aspect_ratio"],
+                    "input": from(i),
+                    "off": n.off,
+                }),
+                Kind::ColorRamp => json!({
+                    "op": "colorRamp",
+                    "settings": n.params,
+                    "input": from(i),
+                    "mask": from(MASK + i),
+                    "off": n.off,
+                }),
                 Kind::Invert => json!({
                     "op": "invert",
                     "input": from(i),
@@ -506,7 +553,15 @@ impl Graph {
         // image socket must never receive a mask-only output.
         let source_channel = from / MASK;
         let target_mask = to >= MASK;
-        let valid = target_mask || source_channel != 4;
+        let source_is_coordinate = self.nodes.get(from % MASK).is_some_and(|n| {
+            matches!(n.kind, Kind::TextureCoordinate | Kind::Mapping)
+        });
+        let target_accepts = match self.nodes.get(to % MASK).map(|n| n.kind) {
+            Some(Kind::TextureCoordinate) => false,
+            Some(Kind::Texture | Kind::Mapping) => source_channel == 0 && source_is_coordinate,
+            _ => true,
+        };
+        let valid = target_accepts && (target_mask || source_channel != 4);
         if valid && !self.loops(from, to) {
             self.links.retain(|&(_, b)| b != to); // one wire per input
             self.links.push((from, to));
@@ -518,6 +573,22 @@ impl Graph {
         self.links.retain(|&(x, y)| !(x == a && y == b));
         self.connect(a, i);
         self.connect(i, b);
+    }
+
+    /// Inserts a node with a regular Image input and output into an existing Image wire.
+    /// The upstream output selector (for example an RGB Split channel) is preserved.
+    fn insert_image_node(&mut self, i: usize, a: usize, b: usize) -> bool {
+        let Some((from, to)) = self.links.iter().copied().find(|&(from, to)| from == a && to == b) else { return false };
+        if to >= MASK || from / MASK == MASK_OUTPUT_CHANNEL || i >= self.nodes.len() {
+            return false;
+        }
+        let mut candidate = self.clone();
+        candidate.insert(i, from, to);
+        if !candidate.links.iter().any(|&link| link == (from, i)) || !candidate.links.iter().any(|&link| link == (i, to)) {
+            return false;
+        }
+        self.links = candidate.links;
+        true
     }
 
     /// Takes node `i` out of the chain and joins its neighbours.
@@ -791,8 +862,104 @@ fn properties_body(
                 }
 
                 ui.separator();
+                ui.small("Connect Texture Coordinate or Mapping to drive the pattern coordinates.");
                 delete = ui.button("Delete node").clicked();
             });
+        }
+        Kind::TextureCoordinate => {
+            ui.heading("Texture Coordinate");
+            n.params["coordinate"] = json!("uv");
+            ui.label("UV");
+            ui.small("Normalized 0–1 coordinates across the document canvas. Tiled renders use absolute document pixels, so values stay consistent across tile boundaries.");
+            ui.small("Output packs U in Red and V in Green.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Mapping => {
+            ui.heading("Mapping");
+            let params = &mut n.params;
+            ui.small("Transforms the incoming UV coordinates around the canvas center.");
+            setting(ui, params, "x", "Offset X", 0.0, -2.0..=2.0);
+            setting(ui, params, "y", "Offset Y", 0.0, -2.0..=2.0);
+            setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
+            setting(ui, params, "scale_x", "Scale X", 1.0, 0.01..=10.0);
+            setting(ui, params, "scale_y", "Scale Y", 1.0, 0.01..=10.0);
+            setting(ui, params, "aspect_ratio", "Aspect ratio (X)", 1.0, 0.01..=10.0);
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::ColorRamp => {
+            ui.heading("Color Ramp");
+            let mut ramp: photocraft_doc::graph::ColorRampSettings = serde_json::from_value(n.params.clone()).unwrap_or_default();
+            let mut mode = ramp.interpolation.clone();
+            egui::ComboBox::from_id_salt(graph_id.with(("ramp_mode", i)))
+                .selected_text(match mode.as_str() { "constant" => "Constant", "smooth" => "Smooth", _ => "Linear" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut mode, "linear".into(), "Linear");
+                    ui.selectable_value(&mut mode, "constant".into(), "Constant");
+                    ui.selectable_value(&mut mode, "smooth".into(), "Smooth");
+                });
+            ramp.interpolation = mode;
+            ui.checkbox(&mut ramp.reverse, "Reverse ramp");
+
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 28.0), Sense::hover());
+            let bands = 96;
+            for band in 0..bands {
+                let t = (band as f32 + 0.5) / bands as f32;
+                let c = ramp.sample(t);
+                let colour = Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8);
+                let x0 = rect.left() + rect.width() * band as f32 / bands as f32;
+                let x1 = rect.left() + rect.width() * (band + 1) as f32 / bands as f32;
+                ui.painter().rect_filled(Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())), 0.0, colour);
+            }
+
+            let mut remove_stop = None;
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                let count = ramp.stops.len();
+                for index in 0..count {
+                    let stop = &mut ramp.stops[index];
+                    ui.horizontal(|ui| {
+                        let mut rgba = [
+                            (stop.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (stop.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (stop.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (stop.color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ];
+                        if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                            stop.color = rgba.map(|v| v as f32 / 255.0);
+                        }
+                        ui.add(egui::Slider::new(&mut stop.position, 0.0..=1.0).show_value(false));
+                        ui.add(egui::DragValue::new(&mut stop.position).speed(0.01).fixed_decimals(3));
+                        stop.position = stop.position.clamp(0.0, 1.0);
+                        if ui.small_button("Remove").clicked() {
+                            remove_stop = Some(index);
+                        }
+                    });
+                }
+            });
+            if let Some(index) = remove_stop {
+                ramp.stops.remove(index);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add stop").clicked() {
+                    let mut sorted: Vec<f32> = ramp.stops.iter().map(|s| s.position.clamp(0.0, 1.0)).collect();
+                    sorted.sort_by(f32::total_cmp);
+                    let mut edges = vec![0.0];
+                    edges.extend(sorted.into_iter().filter(|p| *p > 0.0 && *p < 1.0));
+                    edges.push(1.0);
+                    let (mut best_start, mut best_end, mut best_gap) = (0.0_f32, 1.0_f32, 0.0_f32);
+                    for pair in edges.windows(2) {
+                        if pair[1] - pair[0] > best_gap { best_start = pair[0]; best_end = pair[1]; best_gap = pair[1] - pair[0]; }
+                    }
+                    let position = (best_start + best_end) * 0.5;
+                    let color = ramp.sample(position);
+                    ramp.stops.push(photocraft_doc::graph::ColorRampStop { position, color });
+                }
+                if ui.button("Reset").clicked() {
+                    ramp = photocraft_doc::graph::ColorRampSettings::default();
+                }
+            });
+            ui.small("Input luminance runs from 0 at the left to 1 at the right.");
+            n.params = serde_json::to_value(&ramp).unwrap_or_else(|_| n.params.clone());
+            delete = ui.button("Delete node").clicked();
         }
         Kind::Invert => {
             ui.heading("Invert");
@@ -1227,9 +1394,10 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 }
             }
             let loose = !g.links.iter().any(|&(a, b)| a % MASK == i || b % MASK == i);
-            if !locked && body.drag_stopped() && !g.shaken && loose && kind == Kind::Effect {
+            let accepts_image = matches!(kind, Kind::Effect | Kind::BlackWhite | Kind::Blur | Kind::Texture | Kind::ColorRamp | Kind::Invert | Kind::Transform | Kind::Channel | Kind::RgbSplit);
+            if !locked && body.drag_stopped() && !g.shaken && loose && accepts_image {
                 let centre = rect.center();
-                let wire = g.links.iter().copied().filter(|l| l.1 < MASK && g.nodes[l.0 % MASK].kind != Kind::ToMask).find(|&(a, b)| {
+                let wire = g.links.iter().copied().filter(|&(a, b)| b < MASK && a / MASK != MASK_OUTPUT_CHANNEL).find(|&(a, b)| {
                     distance_to(
                         centre,
                         rect_of(g.nodes[a % MASK].pos, node_size(&g.nodes[a % MASK])).right_center(),
@@ -1237,7 +1405,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     ) < 30.0 * z
                 });
                 if let Some((a, b)) = wire {
-                    g.insert(i, a, b);
+                    g.insert_image_node(i, a, b);
                 }
             }
             if !locked && body.dragged() {
@@ -1333,7 +1501,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 continue;
             }
 
-            if !matches!(kind, Kind::Layer | Kind::Gradient) {
+            if !matches!(kind, Kind::Layer | Kind::Gradient | Kind::TextureCoordinate) {
                 // input socket
                 let hit = Rect::from_center_size(rect.left_center(), Vec2::splat(18.0)).intersect(area);
                 let socket = ui.interact(hit, graph_id.with(("in", i)), Sense::click_and_drag());
@@ -1523,6 +1691,18 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                         new_kind = Some("blur:gaussian".into());
                         chosen = true;
                     }
+                    if ui.button("Texture Coordinate").clicked() {
+                        new_kind = Some("textureCoordinate".into());
+                        chosen = true;
+                    }
+                    if ui.button("Mapping").clicked() {
+                        new_kind = Some("mapping".into());
+                        chosen = true;
+                    }
+                    if ui.button("Color Ramp").clicked() {
+                        new_kind = Some("colorRamp".into());
+                        chosen = true;
+                    }
                     if ui.button("Invert").clicked() {
                         new_kind = Some("invert".into());
                         chosen = true;
@@ -1586,6 +1766,9 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                             ("Grid Pattern", "texture:grid"),
                             ("Concentric Rings", "texture:rings"),
                             ("Brick Pattern", "texture:bricks"),
+                            ("Texture Coordinate", "textureCoordinate"),
+                            ("Mapping", "mapping"),
+                            ("Color Ramp", "colorRamp"),
                             ("Invert", "invert"),
                             ("Note", "note"),
                         ] {
@@ -1676,6 +1859,22 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             } else {
                 g.connect(new, 1);
             }
+        } else if kind == "colorRamp" {
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above)).unwrap_or(0);
+            let wire = if selected == 1 {
+                g.links.iter().copied().find(|&(_, to)| to == 1)
+            } else {
+                g.links.iter().copied().find(|&(from, to)| from % MASK == selected && to < MASK)
+            };
+            g.add(Kind::ColorRamp, "Color Ramp", g.add_at);
+            let new = g.nodes.len() - 1;
+            g.nodes[new].params = serde_json::to_value(photocraft_doc::graph::ColorRampSettings::default()).unwrap_or_else(|_| json!({}));
+            if let Some((from, to)) = wire {
+                g.insert(new, from, to);
+            } else {
+                g.connect(selected, new);
+                g.connect(new, 1);
+            }
         } else if kind.starts_with("blur:") || kind == "invert" {
             let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above)).unwrap_or(0);
             let wire = if selected == 1 {
@@ -1697,15 +1896,42 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 g.connect(selected, new);
                 g.connect(new, 1);
             }
+        } else if kind == "textureCoordinate" || kind == "mapping" {
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output));
+            g.add(
+                if kind == "mapping" { Kind::Mapping } else { Kind::TextureCoordinate },
+                if kind == "mapping" { "Mapping" } else { "Texture Coordinate" },
+                g.add_at,
+            );
+            let new = g.nodes.len() - 1;
+            if kind == "mapping" {
+                g.nodes[new].params = json!({
+                    "x": 0.0, "y": 0.0, "rotation": 0.0,
+                    "scale_x": 1.0, "scale_y": 1.0, "aspect_ratio": 1.0
+                });
+                if let Some(source) = selected.filter(|&i| matches!(g.nodes[i].kind, Kind::TextureCoordinate | Kind::Mapping)) {
+                    g.connect(source, new);
+                }
+            } else if let Some(target) = selected.filter(|&i| matches!(g.nodes[i].kind, Kind::Mapping | Kind::Texture)) {
+                g.connect(new, target);
+            }
         } else if kind.starts_with("texture:") {
             let texture = kind.split_once(':').map(|(_, k)| k).unwrap_or("perlin");
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above)).unwrap_or(0);
+            let wire = if selected == 1 {
+                g.links.iter().copied().find(|&(_, to)| to == 1)
+            } else {
+                g.links.iter().copied().find(|&(from, to)| from % MASK == selected && to < MASK)
+            };
             g.add(Kind::Texture, texture_label(texture), g.add_at);
             let new = g.nodes.len() - 1;
             g.nodes[new].params = json!({ "kind": texture, "scale": 32.0, "seed": 1, "z": 0.0 });
-            let wire = g.links.iter().copied().find(|&(_, to)| to == 1);
             if let Some((from, to)) = wire {
                 g.insert(new, from, to);
             } else {
+                if selected != 1 {
+                    g.connect(selected, new);
+                }
                 g.connect(new, 1);
             }
         } else if kind == "note" {
@@ -1803,3 +2029,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     });
     above
 }
+
+#[cfg(test)]
+#[path = "node_panel_graph_tests.rs"]
+mod graph_tests;
