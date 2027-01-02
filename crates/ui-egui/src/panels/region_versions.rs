@@ -313,6 +313,14 @@ pub(crate) fn panel(app: &PhotocraftApp, id: &str) -> u64 {
         crate::agent_panel::PANEL => settings(app, crate::agent_panel::version(app, app.ctx())),
         // A job on the active document greys the commands it would conflict with, and Quick Actions lists only the
         // enabled ones; the job starts and ends without a command.
+        "nodeProperties" => {
+            let selected = app.session.active().and_then(|st| {
+                let graph_id = egui::Id::new(("vexel_graph", format!("{:?}", st.active_layer)));
+                app.ctx().data(|data| data.get_temp::<Option<usize>>(graph_id.with("selected"))).flatten()
+            });
+            version(app, selected)
+        }
+
         "properties" => version(
             app,
             (

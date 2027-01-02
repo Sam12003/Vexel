@@ -1895,6 +1895,7 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
                     distortion: number("distortion", 0.0),
                     contrast: number("contrast", 1.0),
                     gap: number("gap", 0.08),
+                    stripe_width: number("stripe_width", 0.08),
                     brick_width: number("brick_width", 1.0),
                     row_offset: number("row_offset", 0.5),
                     variation: number("variation", 0.0),

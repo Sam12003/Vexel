@@ -4,6 +4,9 @@ use crate::Adjustment;
 /// Stride used to encode RGB Split's selected output in a graph connection.
 /// A plain node reference is `index`; Red, Green and Blue are `index + stride * 1..=3`.
 pub const OUTPUT_CHANNEL_STRIDE: usize = 10_000;
+/// Channel selector for a node's explicit Mask output.
+pub const MASK_OUTPUT_CHANNEL: usize = 4;
+
 
 #[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
 pub enum NodeOp {
@@ -54,6 +57,8 @@ pub struct TextureSettings {
     pub distortion: f32,
     pub contrast: f32,
     pub gap: f32,
+    /// Stripe Pattern only: visible stripe width in pattern-space units.
+    pub stripe_width: f32,
     pub brick_width: f32,
     pub row_offset: f32,
     pub variation: f32,
@@ -74,6 +79,7 @@ impl Default for TextureSettings {
             distortion: 0.0,
             contrast: 1.0,
             gap: 0.08,
+            stripe_width: 0.08,
             brick_width: 1.0,
             row_offset: 0.5,
             variation: 0.0,

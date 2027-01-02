@@ -4,15 +4,17 @@ use crate::{Buffer, BufferAlloc};
 use craft_cms::math::invert;
 use photocraft_color::blend::BlendMode;
 use photocraft_doc::Layer;
-use photocraft_doc::graph::{NodeOp, OUTPUT_CHANNEL_STRIDE};
+use photocraft_doc::graph::{MASK_OUTPUT_CHANNEL, NodeOp, OUTPUT_CHANNEL_STRIDE};
 
 pub(crate) fn evaluate<A: BufferAlloc>(layer: &Layer, source: &Buffer, cx: &Ctx, alloc: &A) -> Result<Buffer, A::Error> {
     let count = layer.nodes.nodes.len();
     // Each node can be evaluated as its normal Image output or as one of the
     // three channel outputs exposed by an RGB Split node.
-    let mut done: Vec<[Option<Buffer>; 4]> =
+    // Channels 0..=3 are the normal image and RGB outputs; the shared mask
+    // channel is the explicit Mask output used by mask sockets.
+    let mut done: Vec<[Option<Buffer>; 5]> =
         (0..count).map(|_| std::array::from_fn(|_| None)).collect();
-    let mut visiting = vec![[false; 4]; count];
+    let mut visiting = vec![[false; 5]; count];
     let mut output = match layer.nodes.output {
         Some(i) => run(i, layer, source, cx, alloc, &mut done, &mut visiting)?,
         None => alloc.filled(source.rect, [0.0; 4])?, // nothing connected
@@ -22,11 +24,10 @@ pub(crate) fn evaluate<A: BufferAlloc>(layer: &Layer, source: &Buffer, cx: &Ctx,
     // Keeping this separate from per-node masks makes the final layer mask predictable.
     if let Some(mask_node) = layer.nodes.output_mask {
         let mask = run(mask_node, layer, source, cx, alloc, &mut done, &mut visiting)?;
+        let explicit_mask = mask_node / OUTPUT_CHANNEL_STRIDE == MASK_OUTPUT_CHANNEL;
         for (pixel, mask_pixel) in output.px.iter_mut().zip(&mask.px) {
-            let brightness = 0.299 * mask_pixel[0]
-                + 0.587 * mask_pixel[1]
-                + 0.114 * mask_pixel[2];
-            pixel[3] *= brightness.clamp(0.0, 1.0) * mask_pixel[3];
+            let value = if explicit_mask { mask_pixel[0] } else { 0.299 * mask_pixel[0] + 0.587 * mask_pixel[1] + 0.114 * mask_pixel[2] };
+            pixel[3] *= value.clamp(0.0, 1.0) * mask_pixel[3];
         }
     }
 
@@ -39,15 +40,17 @@ fn run<A: BufferAlloc>(
     source: &Buffer,
     cx: &Ctx,
     alloc: &A,
-    done: &mut [[Option<Buffer>; 4]],
-    visiting: &mut [[bool; 4]],
+    done: &mut [[Option<Buffer>; 5]],
+    visiting: &mut [[bool; 5]],
 ) -> Result<Buffer, A::Error> {
     // Encoded source references use the node index in the low digits and
     // (1, 2, 3) in the high digits for Red, Green and Blue respectively.
     let output_channel = i / OUTPUT_CHANNEL_STRIDE;
     let node_index = i % OUTPUT_CHANNEL_STRIDE;
 
-    if output_channel > 3 || node_index >= layer.nodes.nodes.len() {
+    // Older graphs used a plain image index for mask links, so those continue
+    // through channel 0 and are converted at the receiving mask application.
+    if output_channel > MASK_OUTPUT_CHANNEL || node_index >= layer.nodes.nodes.len() {
         return alloc.filled(source.rect, [0.0; 4]);
     }
 
@@ -254,7 +257,14 @@ fn run<A: BufferAlloc>(
 
                 // 3. The pattern itself.
                 let raw = match kind.as_str() {
-                    "stripe" => if x * 0.5 - (x * 0.5).floor() > s.gap { 1.0 } else { 0.0 },
+                    "stripe" => {
+                        // Both dimensions use pattern-space units: width controls the
+                        // visible line, gap controls only the empty distance after it.
+                        let width = s.stripe_width.max(0.001);
+                        let gap = s.gap.max(0.0);
+                        let period = width + gap;
+                        if x.rem_euclid(period) < width { 1.0 } else { 0.0 }
+                    },
                     "checker" => if (x.floor() as i32 + y.floor() as i32).rem_euclid(2) == 0 { 1.0 } else { 0.0 },
                     "grid" => if x - x.floor() < s.gap || y - y.floor() < s.gap { 0.0 } else { 1.0 },
                     "rings" => {
@@ -329,8 +339,14 @@ fn run<A: BufferAlloc>(
             }
         }
     }
-    // A selected RGB output converts only its chosen component to grayscale.
-    if output_channel > 0 && !(node.off && matches!(&node.op, NodeOp::RgbSplit)) {
+    // RGB outputs convert their selected component; the explicit Mask output
+    // converts luminance so the graph's socket type matches its pixel signal.
+    if output_channel == MASK_OUTPUT_CHANNEL {
+        for pixel in &mut result.px {
+            let value = 0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2];
+            *pixel = [value, value, value, pixel[3]];
+        }
+    } else if output_channel > 0 && !(node.off && matches!(&node.op, NodeOp::RgbSplit)) {
         let component = output_channel - 1;
         for pixel in &mut result.px {
             let value = pixel[component];

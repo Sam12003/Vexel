@@ -12,12 +12,14 @@ use crate::theme::Tokens;
 use craft::imaging::ui::adjust::AdjustmentKind;
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use photocraft_doc::LayerContent;
-use photocraft_doc::graph::{NodeGraph, NodeOp, OUTPUT_CHANNEL_STRIDE};
+use photocraft_doc::graph::{MASK_OUTPUT_CHANNEL, NodeGraph, NodeOp, OUTPUT_CHANNEL_STRIDE};
 use serde_json::{Value, json};
 
 const BAR: f32 = 32.0;
 /// A link ending at `MASK + n` goes into node n's mask socket.
 const MASK: usize = OUTPUT_CHANNEL_STRIDE;
+/// Explicit mask-output encoding. Plain image links remain compatible with older graphs.
+const MASK_OUTPUT: usize = OUTPUT_CHANNEL_STRIDE * MASK_OUTPUT_CHANNEL;
 const MASK_COLOUR: Color32 = Color32::from_gray(190);
 const SIDE: f32 = 320.0;
 const NODE: Vec2 = Vec2::new(170.0, 76.0);
@@ -499,9 +501,13 @@ impl Graph {
     }
 
     fn connect(&mut self, from: usize, to: usize) {
-        // `from` may contain an RGB output selector; `to` identifies the receiving
-        // Image or Mask socket. A target socket can have only one incoming wire.
-        if !self.loops(from, to) {
+        // `from` may contain an RGB or explicit Mask output selector. A mask
+        // socket accepts image outputs through luminance conversion, while an
+        // image socket must never receive a mask-only output.
+        let source_channel = from / MASK;
+        let target_mask = to >= MASK;
+        let valid = target_mask || source_channel != 4;
+        if valid && !self.loops(from, to) {
             self.links.retain(|&(_, b)| b != to); // one wire per input
             self.links.push((from, to));
         }
@@ -762,7 +768,10 @@ fn properties_body(
                         setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
                     }
                     "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
-                    "stripe" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
+                    "stripe" => {
+                        setting(ui, params, "stripe_width", "Stripe thickness", 0.08, 0.01..=2.0);
+                        setting(ui, params, "gap", "Gap", 0.08, 0.0..=2.0);
+                    },
                     "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
                     "rings" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
                     "bricks" => {
@@ -874,15 +883,21 @@ pub(crate) fn docked_properties(app: &mut PhotocraftApp, ui: &mut Ui) {
         g.load(&doc_graph);
         g.last_doc = Some(doc_graph);
     }
+    let selected_id = graph_id.with("selected");
+    if let Some(selected) = ui.data_mut(|d| d.get_temp::<Option<usize>>(selected_id)) {
+        g.selected = selected.filter(|&i| i < g.nodes.len());
+    }
     let (delete, set_clip) = properties_body(app, ui, graph_id, &mut g, locked, &adjust, &below, &above_names, clipped);
     if delete {
         if let Some(i) = g.selected {
             g.delete(i);
         }
+        ui.data_mut(|d| d.insert_temp(selected_id, g.selected));
     }
     if let Some(i) = g.selected {
         if i >= g.nodes.len() {
             g.selected = None;
+            ui.data_mut(|d| d.insert_temp(selected_id, None::<usize>));
         }
     }
     if !locked && g.selected.is_some_and(|i| i < g.nodes.len()) {
@@ -947,6 +962,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
         } else if let Some(old) = g.known.iter().rev().find(|k| k.0 == doc_graph).map(|k| k.1.clone()) {
             g.restore(old);
             g.sent = Some(g.command().to_string());
+            ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), None::<usize>));
         }
         g.last_doc = Some(doc_graph);
     }
@@ -962,6 +978,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 g.undo.push(now)
             }
             g.restore(step);
+            ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), None::<usize>));
         }
     }
     if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("vexel_delete"))).is_some() && !locked {
@@ -974,6 +991,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 g.delete(i);
             }
         }
+        ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), g.selected));
     }
     // Ctrl+G, Ctrl+A, Ctrl+D / Esc pressed over the node editor
     match ui.data_mut(|d| d.remove_temp::<String>(egui::Id::new("vexel_action"))).as_deref() {
@@ -1080,6 +1098,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                             g.delete(i);
                         }
                     }
+                    ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), g.selected));
                 }
             });
         });
@@ -1088,7 +1107,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     if open {
         let area = Rect::from_min_max(bar.left_bottom(), panel.max);
 
-        // Background: drag to pan, scroll to zoom, right-click to search
+        // Background: drag to pan, scroll to zoom, right-click or double-click to search
         let back = ui.interact(area, panel_id.with("bg"), Sense::click_and_drag());
 
         // Middle drag pans; left drag draws a selection box
@@ -1098,10 +1117,12 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
         if back.drag_started_by(egui::PointerButton::Primary) {
             g.box_start = ui.input(|i| i.pointer.press_origin());
             g.selected = None;
+            ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), None::<usize>));
         }
         if back.clicked() {
             (g.selected, g.search) = (None, None);
             g.marked.clear();
+            ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), None::<usize>));
         }
         if let Some(p) = back.hover_pos() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1127,16 +1148,22 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let source_index = encoded_from % MASK;
             let source_channel = encoded_from / MASK;
             let out = rect_of(g.nodes[source_index].pos, node_size(&g.nodes[source_index]));
-            let start = if source_channel > 0 && g.nodes[source_index].kind == Kind::RgbSplit {
+            let start = if source_channel > 0 && source_channel < 4 && g.nodes[source_index].kind == Kind::RgbSplit {
                 pos2(out.right(), out.top() + (source_channel as f32 - 0.5) * out.height() / 3.0)
-            } else if b >= MASK {
+            } else if source_channel == 4 {
                 out.right_bottom() - vec2(0.0, 10.0 * z)
             } else {
                 out.right_center()
             };
             let into = rect_of(g.nodes[b % MASK].pos, node_size(&g.nodes[b % MASK]));
             let (end, colour) = if b >= MASK { (into.left_bottom() - vec2(0.0, 9.0 * z), MASK_COLOUR) } else { (into.left_center(), t.accent) };
-            painter.line_segment([start, end], Stroke::new(2.0 * z, colour));
+            if b >= MASK && source_channel == 0 {
+                let middle = start.lerp(end, 0.5);
+                painter.line_segment([start, middle], Stroke::new(2.0 * z, t.accent));
+                painter.line_segment([middle, end], Stroke::new(2.0 * z, MASK_COLOUR));
+            } else {
+                painter.line_segment([start, end], Stroke::new(2.0 * z, colour));
+            }
         }
 
         let mut target = None;
@@ -1146,13 +1173,16 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let body = ui.interact(rect.intersect(area), graph_id.with(i), Sense::click_and_drag());
             if body.clicked() || body.drag_started() {
                 let shift = ui.input(|input| input.modifiers.shift);
+                ui.ctx().request_repaint();
 
                 if shift && body.clicked() && g.marked.contains(&i) {
                     // Shift+click a selected node: deselect only that one
                     g.marked.retain(|&m| m != i);
                     g.selected = g.marked.last().copied();
+                    ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), g.selected));
                 } else {
                     g.selected = Some(i);
+                    ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), Some(i)));
                     if shift && !g.marked.contains(&i) {
                         g.marked.push(i);
                     } else if !g.marked.contains(&i) {
@@ -1218,9 +1248,13 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             }
             let [r, gr, b] = rgb(&g.nodes[i].params, "back", [24, 34, 68]);
             let fill = if kind == Kind::Note { Color32::from_rgb(r, gr, b) } else { t.field };
+            let viewed = g.view.unwrap_or(1) == i;
             let border = if g.marked.contains(&i) { t.accent } else { t.field_border };
             painter.rect_filled(rect, 6.0, fill);
             painter.rect_stroke(rect, 6.0, Stroke::new(1.5, border), StrokeKind::Inside);
+            if viewed {
+                painter.rect_stroke(rect.shrink(3.0), 5.0, Stroke::new(2.5, Color32::LIGHT_GREEN), StrokeKind::Inside);
+            }
             if kind == Kind::Note {
                 let style = &g.nodes[i].params;
                 let [r, gr, b] = rgb(style, "ink", [255, 255, 255]);
@@ -1383,7 +1417,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 let hit = Rect::from_center_size(at, Vec2::splat(16.0)).intersect(area);
 
                 if ui.interact(hit, graph_id.with(("out", i, is_mask)), Sense::drag()).drag_started() && !locked {
-                    g.wire = Some(i);
+                    g.wire = Some(if is_mask { MASK_OUTPUT + i } else { i });
                     g.wire_mask = is_mask;
                 }
 
@@ -1402,7 +1436,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let source_index = from % MASK;
             let source_channel = from / MASK;
             let out = rect_of(g.nodes[source_index].pos, node_size(&g.nodes[source_index]));
-            let start = if source_channel > 0 && g.nodes[source_index].kind == Kind::RgbSplit {
+            let start = if source_channel > 0 && source_channel < 4 && g.nodes[source_index].kind == Kind::RgbSplit {
                 pos2(out.right(), out.top() + (source_channel as f32 - 0.5) * out.height() / 3.0)
             } else if g.wire_mask {
                 out.right_bottom() - vec2(0.0, 10.0 * z)
@@ -1435,24 +1469,15 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
 
         g.radial_menu(ui.ctx(), panel_id, locked);
 
-        // Double-click empty space: add a sticky note there and start typing
-        if !locked && back.double_clicked() {
-            if let Some(p) = back.interact_pointer_pos() {
-                g.add(Kind::Note, "Note", ((p - pan) / z).to_pos2());
-                g.editing = g.selected;
-
-                if let Some(i) = g.editing {
-                    ui.memory_mut(|m| m.request_focus(graph_id.with(("note", i))));
-                }
-            }
-        }
-
-        // Right-click search menu
-        if let Some(p) = menu_at.filter(|_| !locked) {
+        // Right-click or double-click empty graph space opens node search.
+        let double_click_at = back.double_clicked().then(|| back.interact_pointer_pos()).flatten();
+        if let Some(p) = menu_at.or(double_click_at).filter(|_| !locked) {
             g.search = Some((p, ((p - pan) / z).to_pos2()));
             g.query.clear();
+            ui.ctx().request_repaint();
         }
         if let Some((screen, at)) = g.search {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("vexel_node_search_open"), true));
             g.add_at = at;
             let mut chosen = false;
             let mut keep = true;
@@ -1502,10 +1527,6 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                         new_kind = Some("invert".into());
                         chosen = true;
                     }
-                    if ui.button("To Mask").clicked() {
-                        new_kind = Some("toMask".into());
-                        chosen = true;
-                    }
                     if ui.button("Black & White").clicked() {
                         new_kind = Some("blackWhite".into());
                         chosen = true;
@@ -1551,7 +1572,6 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     });
                 } else {
                     let query = g.query.to_lowercase();
-                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
                         for (name, key) in [
                             ("Fast Blur", "blur:fast"),
@@ -1567,6 +1587,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                             ("Concentric Rings", "texture:rings"),
                             ("Brick Pattern", "texture:bricks"),
                             ("Invert", "invert"),
+                            ("Note", "note"),
                         ] {
                             if name.to_lowercase().contains(&query) && ui.button(name).clicked() {
                                 new_kind = Some(key.into());
@@ -1586,7 +1607,10 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             });
             if chosen || !keep || ui.input(|i| i.key_pressed(Key::Escape)) {
                 g.search = None;
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("vexel_node_search_open"), false));
             }
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("vexel_node_search_open"), false));
         }
 
         // Resize: drag the top edge
@@ -1684,11 +1708,12 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             } else {
                 g.connect(new, 1);
             }
-        } else if kind == "toMask" {
-            let at = g.add_at;
-            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)).unwrap_or(0);
-            g.add(Kind::ToMask, "To Mask", at);
-            g.connect(selected, g.nodes.len() - 1);
+        } else if kind == "note" {
+            g.add(Kind::Note, "Note", g.add_at);
+            g.editing = g.selected;
+            if let Some(i) = g.editing {
+                ui.memory_mut(|m| m.request_focus(graph_id.with(("note", i))));
+            }
         } else if kind == "blackWhite" {
             let at = g.add_at;
             let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)).unwrap_or(0);
@@ -1744,6 +1769,9 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 }
             }
         }
+    }
+    if g.selected.is_some() {
+        ui.data_mut(|d| d.insert_temp(graph_id.with("selected"), g.selected));
     }
     // After a gesture ends: remember it for undo, and tell the layer
     if !ui.input(|i| i.pointer.any_down()) {

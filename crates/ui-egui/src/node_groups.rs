@@ -35,7 +35,10 @@ pub(super) fn stable(ui: &Ui, id: egui::Id, rect: Rect, add: impl FnOnce(&mut Ui
 /// Runs on the raw input, before egui or PhotoCraft see any key.
 pub(super) fn filter_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let over = ctx.data_mut(|d| d.get_temp::<bool>(egui::Id::new("vexel_over"))).unwrap_or(false);
-    let typing = ctx.text_edit_focused();
+    // During raw-input filtering, `text_edit_focused` can lag one frame behind
+    // a newly opened search box. Any egui focus is a safer indication that the
+    // key belongs to a field rather than a node-editor shortcut.
+    let typing = ctx.text_edit_focused() || ctx.memory(|m| m.focused().is_some());
 
     raw.events.retain(|event| {
         // Copy, cut and paste arrive as their own events.

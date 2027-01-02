@@ -334,8 +334,10 @@ impl PhotocraftApp {
             })
             .show(ui, self);
 
-        // VEXEL: while typing, ignore screen mode changes (the F key)
-        let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some();
+        // While a text field or the node search owns input, do not apply the
+        // shell's screen-mode binding (F) from its bound local value.
+        let node_search_open = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("vexel_node_search_open"))).unwrap_or(false);
+        let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some() || node_search_open;
 
         if !typing {
             self.ui.view.screen_mode = mode;
