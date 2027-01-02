@@ -11,8 +11,8 @@ use crate::PhotocraftApp;
 use crate::theme::Tokens;
 use craft::imaging::ui::adjust::AdjustmentKind;
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use photocraft_doc::LayerContent;
 use photocraft_doc::graph::{NodeGraph, NodeOp, OUTPUT_CHANNEL_STRIDE};
-use photocraft_doc::{Adjustment, LayerContent};
 use serde_json::{Value, json};
 
 const BAR: f32 = 32.0;
@@ -245,7 +245,7 @@ struct Graph {
     zoom: f32,
     wire: Option<usize>,
     view: Option<usize>, // node shown on the canvas instead of Output
-    wire_mask: bool, // the wire being dragged came from a Mask output
+    wire_mask: bool,     // the wire being dragged came from a Mask output
     selected: Option<usize>,
     marked: Vec<usize>,
     box_start: Option<Pos2>,
@@ -331,35 +331,35 @@ impl Graph {
                 self.nodes[i].key = key;
                 self.nodes[i].params = params;
             }
-            
+
             if matches!(n.op, NodeOp::ToMask) {
                 self.nodes[i] = node(Kind::ToMask, "To Mask", pos2(40.0 + i as f32 * 190.0 - 190.0, 140.0));
             }
-            
+
             if matches!(n.op, NodeOp::BlackWhite) {
                 self.nodes[i] = node(Kind::BlackWhite, "Black & White", pos2(40.0 + i as f32 * 190.0 - 190.0, 140.0));
             }
-            
+
             if !n.note.is_empty() {
                 self.nodes[i] = node(Kind::Note, &n.note, pos2(40.0 + i as f32 * 190.0 - 190.0, 140.0));
                 self.nodes[i].params = serde_json::from_str(&n.style).unwrap_or(Value::Null);
             }
-            
+
             if let NodeOp::Transform { x, y, angle, scale, width, height } = n.op {
                 self.nodes[i] = node(Kind::Transform, "Transform", pos2(40.0 + i as f32 * 190.0 - 190.0, 50.0));
                 self.nodes[i].params = json!({ "x": x, "y": y, "angle": angle, "scale": scale, "width": width, "height": height });
             }
-            
+
             if matches!(n.op, NodeOp::RgbSplit) {
                 self.nodes[i] = node(Kind::RgbSplit, "RGB Split", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
             }
-            
+
             if let NodeOp::Channel { channel } = n.op {
                 let name = ["Red", "Green", "Blue"][channel.min(2)];
                 self.nodes[i] = node(Kind::Channel, name, pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
                 self.nodes[i].params = json!({ "channel": channel });
             }
-            
+
             if let NodeOp::Gradient { x0, y0, x1, y1, radial } = n.op {
                 self.nodes[i] = node(Kind::Gradient, "Gradient", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
                 self.nodes[i].params = json!({ "x0": x0, "y0": y0, "x1": x1, "y1": y1, "radial": radial });
@@ -409,7 +409,22 @@ impl Graph {
     /// What the layer is told: every node, plus what Output is wired to.
     fn command(&self) -> Value {
         let from = |to: usize| self.links.iter().find(|&&(_, b)| b == to).map(|&(a, _)| a);
-        if !self.nodes.iter().any(|n| matches!(n.kind, Kind::Effect | Kind::ToMask | Kind::BlackWhite | Kind::Note | Kind::Gradient | Kind::Blur | Kind::Texture | Kind::Invert | Kind::Transform | Kind::Channel | Kind::RgbSplit) || n.group.is_some()) && self.view.is_none()
+        if !self.nodes.iter().any(|n| {
+            matches!(
+                n.kind,
+                Kind::Effect
+                    | Kind::ToMask
+                    | Kind::BlackWhite
+                    | Kind::Note
+                    | Kind::Gradient
+                    | Kind::Blur
+                    | Kind::Texture
+                    | Kind::Invert
+                    | Kind::Transform
+                    | Kind::Channel
+                    | Kind::RgbSplit
+            ) || n.group.is_some()
+        }) && self.view.is_none()
             && from(1) == Some(0)
             && from(MASK + 1).is_none()
         {
@@ -480,10 +495,7 @@ impl Graph {
     fn loops(&self, from: usize, to: usize) -> bool {
         let from_node = from % MASK;
         let to_node = to % MASK;
-        from_node == to_node
-            || self.links.iter().any(|&(upstream, target)| {
-                target % MASK == from_node && self.loops(upstream, to_node)
-            })
+        from_node == to_node || self.links.iter().any(|&(upstream, target)| target % MASK == from_node && self.loops(upstream, to_node))
     }
 
     fn connect(&mut self, from: usize, to: usize) {
@@ -510,12 +522,7 @@ impl Graph {
             return;
         }
         // Source indices may carry an RGB output selector in their high digits.
-        let outputs: Vec<usize> = self
-            .links
-            .iter()
-            .filter(|link| link.0 % MASK == i)
-            .map(|link| link.1)
-            .collect();
+        let outputs: Vec<usize> = self.links.iter().filter(|link| link.0 % MASK == i).map(|link| link.1).collect();
         self.links.retain(|&(from, to)| from % MASK != i && to % MASK != i);
         if let Some(from) = from {
             for to in outputs {
@@ -557,6 +564,342 @@ pub(crate) fn filter_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
     groups::filter_input(ctx, raw);
 }
 
+/// Renders the node property controls. The same renderer is used by the docked panel and
+/// by the node editor's legacy layout, so edits always have one implementation.
+fn properties_body(
+    app: &mut PhotocraftApp,
+    ui: &mut Ui,
+    graph_id: egui::Id,
+    g: &mut Graph,
+    locked: bool,
+    adjust: &Option<(photocraft_doc::LayerId, String, Vec<(String, Value)>)>,
+    below: &[String],
+    above_names: &[String],
+    clipped: bool,
+) -> (bool, Option<bool>) {
+    let mut delete = false;
+    let mut set_clip = None;
+    ui.strong("Node Properties");
+    ui.add_space(6.0);
+    let Some(i) = g.selected.filter(|&i| i < g.nodes.len()) else {
+        ui.centered_and_justified(|ui| {
+            ui.label("No node selected");
+        });
+        return (false, None);
+    };
+
+    // Group settings
+    if !locked {
+        g.group_settings(ui, i);
+    }
+
+    let n = &mut g.nodes[i];
+    // Add the editable controls for a new node type in this match.
+    // Keep parameter keys identical to the JSON written by Graph::command().
+    if !matches!(n.kind, Kind::Effect | Kind::Layer | Kind::Above | Kind::Output | Kind::Note | Kind::Adjust) {
+        let mut enabled = !n.off;
+        if ui.checkbox(&mut enabled, "Enabled").changed() {
+            n.off = !enabled;
+        }
+    }
+    ui.add_enabled_ui(!locked, |ui| match n.kind {
+        Kind::Layer => {
+            ui.label(format!("Source: {}", n.name));
+            if adjust.is_some() {
+                if clipped {
+                    if let Some(name) = below.last() {
+                        ui.small(name);
+                    }
+                } else {
+                    for name in below {
+                        ui.small(name);
+                    }
+                }
+            }
+        }
+        Kind::Above => {
+            ui.label("For reference only");
+            for name in above_names {
+                ui.small(name);
+            }
+        }
+        Kind::Effect => {
+            ui.heading(&n.name);
+            let mut on = !n.off;
+            if ui.checkbox(&mut on, "Enabled").changed() {
+                n.off = !on;
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().slider_width = SIDE - 110.0;
+                node_editor(app, ui, graph_id.with(("editor", i)), &n.key, &mut n.params);
+                ui.separator();
+                delete = ui.button("Delete node").clicked();
+            });
+        }
+        Kind::Transform => {
+            ui.heading("Transform");
+            ui.label("Move, rotate and scale the incoming image.");
+
+            // Keep a slider for broad adjustments and a DragValue for precise entry.
+            // When adding another transform property, add its key and range here.
+            for (key, label, range, speed) in [
+                ("x", "Move X", -5000.0..=5000.0, 1.0),
+                ("y", "Move Y", -5000.0..=5000.0, 1.0),
+                ("angle", "Rotate", -360.0..=360.0, 0.5),
+                ("scale", "Scale", 0.01..=10.0, 0.01),
+            ] {
+                let mut value = n.params[key].as_f64().unwrap_or(if key == "scale" { 1.0 } else { 0.0 }) as f32;
+                ui.label(label);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut value, range).show_value(false));
+                    ui.add(egui::DragValue::new(&mut value).speed(speed));
+                });
+                n.params[key] = json!(value);
+            }
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Channel => {
+            ui.label("One colour channel as black and white");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::RgbSplit => {
+            ui.heading("RGB Split");
+            ui.label("Separate Red, Green and Blue channel outputs.");
+            ui.small("Connect any channel output to an Image or Mask input.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Gradient => {
+            ui.heading("Gradient");
+
+            let mut radial = n.params["radial"].as_bool().unwrap_or(false);
+            egui::ComboBox::from_id_salt(graph_id.with(("gradient_mode", i))).width(150.0).selected_text(if radial { "Radial" } else { "Linear" }).show_ui(
+                ui,
+                |ui| {
+                    ui.selectable_value(&mut radial, false, "Linear");
+                    ui.selectable_value(&mut radial, true, "Radial");
+                },
+            );
+            n.params["radial"] = json!(radial);
+
+            // Points are in document pixels
+            for (key, label) in [("x0", "Start X"), ("y0", "Start Y"), ("x1", "End X"), ("y1", "End Y")] {
+                let mut value = n.params[key].as_f64().unwrap_or(0.0);
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if ui.add(egui::DragValue::new(&mut value).speed(2.0)).changed() {
+                        n.params[key] = json!(value);
+                    }
+                });
+            }
+
+            if ui.button("Swap black and white").clicked() && !radial {
+                for (a, b) in [("x0", "x1"), ("y0", "y1")] {
+                    let first = n.params[a].clone();
+                    n.params[a] = n.params[b].clone();
+                    n.params[b] = first;
+                }
+            }
+
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Blur => {
+            ui.heading("Blur");
+            let mut mode = n.params["mode"].as_str().unwrap_or("gaussian").to_string();
+            egui::ComboBox::from_id_salt(graph_id.with(("blur_mode", i)))
+                .selected_text(match mode.as_str() {
+                    "fast" => "Fast Blur",
+                    "box" => "Box Blur",
+                    _ => "Gaussian Blur",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut mode, "fast".into(), "Fast Blur");
+                    ui.selectable_value(&mut mode, "gaussian".into(), "Gaussian Blur");
+                    ui.selectable_value(&mut mode, "box".into(), "Box Blur");
+                });
+            n.params["mode"] = json!(mode);
+            let mut radius = n.params["radius"].as_f64().unwrap_or(8.0);
+            if ui.add(egui::Slider::new(&mut radius, 0.0..=100.0).text("Radius")).changed() {
+                n.params["radius"] = json!(radius);
+            }
+            if mode == "fast" {
+                let mut quality = n.params["quality"].as_u64().unwrap_or(2) as u32;
+                if ui.add(egui::Slider::new(&mut quality, 1..=3).text("Quality")).changed() {
+                    n.params["quality"] = json!(quality);
+                }
+            }
+            ui.small("Gaussian is weighted; Box averages; Fast uses repeated box passes.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Texture => {
+            let kind = n.params["kind"].as_str().unwrap_or("perlin").to_string();
+            ui.heading(texture_label(&kind));
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let params = &mut n.params;
+
+                ui.strong("Transform");
+                setting(ui, params, "x", "Position X", 0.0, -2000.0..=2000.0);
+                setting(ui, params, "y", "Position Y", 0.0, -2000.0..=2000.0);
+                setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
+                setting(ui, params, "scale", "Scale", 32.0, 2.0..=512.0);
+                setting(ui, params, "stretch", "Stretch X", 1.0, 0.1..=10.0);
+
+                ui.separator();
+                ui.strong("Pattern");
+                let mut seed = params["seed"].as_u64().unwrap_or(1) as u32;
+                if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
+                    params["seed"] = json!(seed);
+                }
+                setting(ui, params, "distortion", "Distortion", 0.0, 0.0..=4.0);
+                setting(ui, params, "contrast", "Contrast", 1.0, 0.0..=4.0);
+
+                // Controls that only some textures use
+                match kind.as_str() {
+                    "perlin" => {
+                        setting(ui, params, "detail", "Detail", 4.0, 1.0..=8.0);
+                        setting(ui, params, "roughness", "Roughness", 0.5, 0.0..=1.0);
+                        setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
+                    }
+                    "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
+                    "stripe" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
+                    "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
+                    "rings" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
+                    "bricks" => {
+                        setting(ui, params, "brick_width", "Brick width", 1.0, 0.25..=6.0);
+                        setting(ui, params, "gap", "Mortar thickness", 0.08, 0.0..=0.4);
+                        setting(ui, params, "row_offset", "Row offset", 0.5, 0.0..=1.0);
+                        setting(ui, params, "variation", "Shade variation", 0.0, 0.0..=1.0);
+                    }
+                    "voronoi" => {
+                        setting(ui, params, "randomness", "Randomness", 1.0, 0.0..=1.0);
+                        let mut edges = params["edges"].as_bool().unwrap_or(false);
+                        if ui.checkbox(&mut edges, "Show cell edges").changed() {
+                            params["edges"] = json!(edges);
+                        }
+                    }
+                    _ => {}
+                }
+
+                ui.separator();
+                delete = ui.button("Delete node").clicked();
+            });
+        }
+        Kind::Invert => {
+            ui.heading("Invert");
+            ui.label("Inverts color of input image");
+            ui.small("Connect any channel output to an Image or Mask input.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::ToMask => {
+            ui.heading("To Mask");
+            ui.label("Converts the input image to a grayscale mask signal.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::BlackWhite => {
+            ui.heading("Black & White");
+            ui.label("Converts the input to grayscale and keeps it as an image.");
+            delete = ui.button("Delete node").clicked();
+        }
+        Kind::Output => {
+            ui.heading("Output");
+            ui.label("Final image result with an optional Layer Mask input.");
+        }
+        Kind::Adjust => {
+            if adjust.is_none() {
+                return;
+            }
+            ui.label("Affects");
+            for (value, text) in [(true, "Only the layer below"), (false, "All layers below")] {
+                if ui.radio(clipped == value, text).clicked() && clipped != value {
+                    set_clip = Some(value);
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let found = app.session.active().and_then(|s| {
+                    let layer = s.doc.layer(s.active_layer?)?;
+                    match &layer.content {
+                        LayerContent::Adjustment(adj) => Some((layer.id, adj.clone())),
+                        _ => None,
+                    }
+                });
+                if let Some((id, adj)) = found {
+                    ui.push_id("vexel_layer_editor", |ui| crate::dialogs::adjust_editors::layer_editor(app, ui, id, &adj));
+                }
+            });
+        }
+        Kind::Note => {
+            ui.text_edit_multiline(&mut n.name);
+            note_settings(ui, &mut n.params);
+            delete = ui.button("Delete note").clicked();
+        }
+    });
+    (delete, set_clip)
+}
+
+/// Draws Node Properties in the application's dock, using the graph state shared
+/// with the canvas node editor.
+pub(crate) fn docked_properties(app: &mut PhotocraftApp, ui: &mut Ui) {
+    let Some(st) = app.session.active() else {
+        ui.centered_and_justified(|ui| ui.label("No node selected"));
+        return;
+    };
+    let graph_id = egui::Id::new(("vexel_graph", format!("{:?}", st.active_layer)));
+    let layer = st.active_layer.and_then(|id| st.doc.layer(id));
+    let Some(layer) = layer else {
+        ui.centered_and_justified(|ui| ui.label("No node selected"));
+        return;
+    };
+    let layer_id = layer.id;
+    let locked = st.active_layer.is_some_and(|id| {
+        let locks = st.doc.effective_locks(id);
+        locks.all || locks.pixels
+    });
+    let adjust = st.active_layer.and_then(|id| st.doc.layer(id)).and_then(|l| {
+        let LayerContent::Adjustment(adj) = &l.content else { return None };
+        let debug = format!("{adj:?}");
+        let title = pretty(debug.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("Adjustment"));
+        let params = photocraft_engine::adjust_params::to_params(adj);
+        let rows: Vec<(String, Value)> = params.as_object().map(|m| m.clone().into_iter().collect()).unwrap_or_default();
+        Some((l.id, title, rows))
+    });
+    let below: Vec<String> = st.doc.walk().into_iter().take_while(|(_, _, l)| Some(l.id) != st.active_layer).map(|(_, _, l)| l.name.clone()).collect();
+    let above_names: Vec<String> =
+        st.doc.walk().into_iter().skip_while(|(_, _, l)| Some(l.id) != st.active_layer).skip(1).map(|(_, _, l)| l.name.clone()).collect();
+    let clipped = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.clipped);
+    let doc_graph = layer.nodes.clone();
+    let mut g: Graph = ui.data_mut(|d| d.get_temp(graph_id)).unwrap_or_default();
+    if g.last_doc.is_none() {
+        g.load(&doc_graph);
+        g.last_doc = Some(doc_graph);
+    }
+    let (delete, set_clip) = properties_body(app, ui, graph_id, &mut g, locked, &adjust, &below, &above_names, clipped);
+    if delete {
+        if let Some(i) = g.selected {
+            g.delete(i);
+        }
+    }
+    if let Some(i) = g.selected {
+        if i >= g.nodes.len() {
+            g.selected = None;
+        }
+    }
+    if !locked && g.selected.is_some_and(|i| i < g.nodes.len()) {
+        // The delete button is rendered by properties_body; the graph's own delete
+        // method clears selection and repairs all links.
+        // (The action is consumed below through the returned flag.)
+    }
+    if let Some(limit) = set_clip {
+        let command = if limit { "layer.createClippingMask" } else { "layer.releaseClippingMask" };
+        if let Err(e) = app.run(command, json!({ "layer": layer_id.0 })) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(graph_id, g));
+}
+
 /// Draws the panel along the bottom of `room` and returns the space left above it.
 pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     let Some(st) = app.session.active() else { return room };
@@ -579,12 +922,11 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
         Some((l.id, title, rows))
     });
     // Visible layers listed before this one: what "Image below" is made of
-    let below: Vec<String> = st.doc.walk().into_iter().take_while(|(_, _, l)| Some(l.id) != st.active_layer).map(|(_, _, l)| l.name.clone()).collect();
+    let _below: Vec<String> = st.doc.walk().into_iter().take_while(|(_, _, l)| Some(l.id) != st.active_layer).map(|(_, _, l)| l.name.clone()).collect();
     let above_names: Vec<String> =
         st.doc.walk().into_iter().skip_while(|(_, _, l)| Some(l.id) != st.active_layer).skip(1).map(|(_, _, l)| l.name.clone()).collect();
     // A clipped adjustment only changes the layer directly below it
     let clipped = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.clipped);
-    let mut set_clip: Option<bool> = None;
     let doc_graph: NodeGraph = st.active_layer.and_then(|id| st.doc.layer(id)).map(|l| l.nodes.clone()).unwrap_or_default();
     let mut new_kind: Option<String> = None;
 
@@ -744,271 +1086,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
     });
 
     if open {
-        let mut area = Rect::from_min_max(bar.left_bottom(), panel.max);
-
-        // Movable, resizable properties window. egui retains its window geometry.
-        let mut delete = false;
-        egui::Window::new("Node Properties")
-            .id(panel_id.with("properties_window"))
-            .default_pos(pos2(area.right() - SIDE - 12.0, area.top() + 12.0))
-            .default_size(vec2(SIDE, (area.height() - 24.0).max(180.0)))
-            .resizable(true)
-            .collapsible(false)
-            .show(ui.ctx(), |ui| {
-                ui.strong("Node Properties");
-                ui.add_space(6.0);
-                let Some(i) = g.selected.filter(|&i| i < g.nodes.len()) else {
-                    ui.centered_and_justified(|ui| { ui.label("No node selected"); });
-                    return;
-                };
-
-                // Group settings
-                if !locked {
-                    g.group_settings(ui, i);
-                }
-
-                let n = &mut g.nodes[i];
-                // Add the editable controls for a new node type in this match.
-                // Keep parameter keys identical to the JSON written by Graph::command().
-                if !matches!(n.kind, Kind::Effect | Kind::Layer | Kind::Above | Kind::Output | Kind::Note | Kind::Adjust) {
-                    let mut enabled = !n.off;
-                    if ui.checkbox(&mut enabled, "Enabled").changed() {
-                        n.off = !enabled;
-                    }
-                }
-                ui.add_enabled_ui(!locked, |ui| match n.kind {
-                    Kind::Layer => {
-                        ui.label(format!("Source: {}", n.name));
-                        if adjust.is_some() {
-                            if clipped {
-                                if let Some(name) = below.last() {
-                                    ui.small(name);
-                                }
-                            } else {
-                                for name in &below {
-                                    ui.small(name);
-                                }
-                            }
-                        }
-                    }
-                    Kind::Above => {
-                        ui.label("For reference only");
-                        for name in &above_names {
-                            ui.small(name);
-                        }
-                    }
-                    Kind::Effect => {
-                        ui.heading(&n.name);
-                        let mut on = !n.off;
-                        if ui.checkbox(&mut on, "Enabled").changed() {
-                            n.off = !on;
-                        }
-                        ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.spacing_mut().slider_width = SIDE - 110.0;
-                            node_editor(app, ui, graph_id.with(("editor", i)), &n.key, &mut n.params);
-                            ui.separator();
-                            delete = ui.button("Delete node").clicked();
-                        });
-                    }
-                    Kind::Transform => {
-                        ui.heading("Transform");
-                        ui.label("Move, rotate and scale the incoming image.");
-
-                        // Keep a slider for broad adjustments and a DragValue for precise entry.
-                        // When adding another transform property, add its key and range here.
-                        for (key, label, range, speed) in [
-                            ("x", "Move X", -5000.0..=5000.0, 1.0),
-                            ("y", "Move Y", -5000.0..=5000.0, 1.0),
-                            ("angle", "Rotate", -360.0..=360.0, 0.5),
-                            ("scale", "Scale", 0.01..=10.0, 0.01),
-                        ] {
-                            let mut value = n.params[key].as_f64().unwrap_or(if key == "scale" { 1.0 } else { 0.0 }) as f32;
-                            ui.label(label);
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Slider::new(&mut value, range).show_value(false));
-                                ui.add(egui::DragValue::new(&mut value).speed(speed));
-                            });
-                            n.params[key] = json!(value);
-                        }
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::Channel => {
-                        ui.label("One colour channel as black and white");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::RgbSplit => {
-                        ui.heading("RGB Split");
-                        ui.label("Separate Red, Green and Blue channel outputs.");
-                        ui.small("Connect any channel output to an Image or Mask input.");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::Gradient => {
-                        ui.heading("Gradient");
-
-                        let mut radial = n.params["radial"].as_bool().unwrap_or(false);
-                        egui::ComboBox::from_id_salt(graph_id.with(("gradient_mode", i)))
-                            .width(150.0)
-                            .selected_text(if radial { "Radial" } else { "Linear" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut radial, false, "Linear");
-                                ui.selectable_value(&mut radial, true, "Radial");
-                            });
-                        n.params["radial"] = json!(radial);
-
-                        // Points are in document pixels
-                        for (key, label) in [("x0", "Start X"), ("y0", "Start Y"), ("x1", "End X"), ("y1", "End Y")] {
-                            let mut value = n.params[key].as_f64().unwrap_or(0.0);
-                            ui.horizontal(|ui| {
-                                ui.label(label);
-                                if ui.add(egui::DragValue::new(&mut value).speed(2.0)).changed() {
-                                    n.params[key] = json!(value);
-                                }
-                            });
-                        }
-
-                        if ui.button("Swap black and white").clicked() && !radial {
-                            for (a, b) in [("x0", "x1"), ("y0", "y1")] {
-                                let first = n.params[a].clone();
-                                n.params[a] = n.params[b].clone();
-                                n.params[b] = first;
-                            }
-                        }
-
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::Blur => {
-                        ui.heading("Blur");
-                        let mut mode = n.params["mode"].as_str().unwrap_or("gaussian").to_string();
-                        egui::ComboBox::from_id_salt(graph_id.with(("blur_mode", i)))
-                            .selected_text(match mode.as_str() { "fast" => "Fast Blur", "box" => "Box Blur", _ => "Gaussian Blur" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut mode, "fast".into(), "Fast Blur");
-                                ui.selectable_value(&mut mode, "gaussian".into(), "Gaussian Blur");
-                                ui.selectable_value(&mut mode, "box".into(), "Box Blur");
-                            });
-                        n.params["mode"] = json!(mode);
-                        let mut radius = n.params["radius"].as_f64().unwrap_or(8.0);
-                        if ui.add(egui::Slider::new(&mut radius, 0.0..=100.0).text("Radius")).changed() {
-                            n.params["radius"] = json!(radius);
-                        }
-                        if mode == "fast" {
-                            let mut quality = n.params["quality"].as_u64().unwrap_or(2) as u32;
-                            if ui.add(egui::Slider::new(&mut quality, 1..=3).text("Quality")).changed() {
-                                n.params["quality"] = json!(quality);
-                            }
-                        }
-                        ui.small("Gaussian is weighted; Box averages; Fast uses repeated box passes.");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::Texture => {
-                        let kind = n.params["kind"].as_str().unwrap_or("perlin").to_string();
-                        ui.heading(texture_label(&kind));
-
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let params = &mut n.params;
-
-                            ui.strong("Transform");
-                            setting(ui, params, "x", "Position X", 0.0, -2000.0..=2000.0);
-                            setting(ui, params, "y", "Position Y", 0.0, -2000.0..=2000.0);
-                            setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
-                            setting(ui, params, "scale", "Scale", 32.0, 2.0..=512.0);
-                            setting(ui, params, "stretch", "Stretch X", 1.0, 0.1..=10.0);
-
-                            ui.separator();
-                            ui.strong("Pattern");
-                            let mut seed = params["seed"].as_u64().unwrap_or(1) as u32;
-                            if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
-                                params["seed"] = json!(seed);
-                            }
-                            setting(ui, params, "distortion", "Distortion", 0.0, 0.0..=4.0);
-                            setting(ui, params, "contrast", "Contrast", 1.0, 0.0..=4.0);
-
-                            // Controls that only some textures use
-                            match kind.as_str() {
-                                "perlin" => {
-                                    setting(ui, params, "detail", "Detail", 4.0, 1.0..=8.0);
-                                    setting(ui, params, "roughness", "Roughness", 0.5, 0.0..=1.0);
-                                    setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
-                                }
-                                "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
-                                "stripe" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
-                                "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
-                                "rings" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
-                                "bricks" => {
-                                    setting(ui, params, "brick_width", "Brick width", 1.0, 0.25..=6.0);
-                                    setting(ui, params, "gap", "Mortar thickness", 0.08, 0.0..=0.4);
-                                    setting(ui, params, "row_offset", "Row offset", 0.5, 0.0..=1.0);
-                                    setting(ui, params, "variation", "Shade variation", 0.0, 0.0..=1.0);
-                                }
-                                "voronoi" => {
-                                    setting(ui, params, "randomness", "Randomness", 1.0, 0.0..=1.0);
-                                    let mut edges = params["edges"].as_bool().unwrap_or(false);
-                                    if ui.checkbox(&mut edges, "Show cell edges").changed() {
-                                        params["edges"] = json!(edges);
-                                    }
-                                }
-                                _ => {}
-                            }
-
-                            ui.separator();
-                            delete = ui.button("Delete node").clicked();
-                        });
-                    }
-                    Kind::Invert => {
-                        ui.heading("Invert");
-                        ui.label("Inverts color of input image");
-                        ui.small("Connect any channel output to an Image or Mask input.");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::ToMask => {
-                        ui.heading("To Mask");
-                        ui.label("Converts the input image to a grayscale mask signal.");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::BlackWhite => {
-                        ui.heading("Black & White");
-                        ui.label("Converts the input to grayscale and keeps it as an image.");
-                        delete = ui.button("Delete node").clicked();
-                    }
-                    Kind::Output => {
-                        ui.heading("Output");
-                        ui.label("Final image result with an optional Layer Mask input.");
-                    }
-                    Kind::Adjust => {
-                        if adjust.is_none() {
-                            return;
-                        }
-                        ui.label("Affects");
-                        for (value, text) in [(true, "Only the layer below"), (false, "All layers below")] {
-                            if ui.radio(clipped == value, text).clicked() && clipped != value {
-                                set_clip = Some(value);
-                            }
-                        }
-                        ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let found = app.session.active().and_then(|s| {
-                                let layer = s.doc.layer(s.active_layer?)?;
-                                match &layer.content {
-                                    LayerContent::Adjustment(adj) => Some((layer.id, adj.clone())),
-                                    _ => None,
-                                }
-                            });
-                            if let Some((id, adj)) = found {
-                                ui.push_id("vexel_layer_editor", |ui| crate::dialogs::adjust_editors::layer_editor(app, ui, id, &adj));
-                            }
-                        });
-                    }
-                    Kind::Note => {
-                        ui.text_edit_multiline(&mut n.name);
-                        note_settings(ui, &mut n.params);
-                        delete = ui.button("Delete note").clicked();
-                    }
-                });
-            });
-        if delete {
-            if let Some(i) = g.selected { g.delete(i); }
-        }
+        let area = Rect::from_min_max(bar.left_bottom(), panel.max);
 
         // Background: drag to pan, scroll to zoom, right-click to search
         let back = ui.interact(area, panel_id.with("bg"), Sense::click_and_drag());
@@ -1040,9 +1118,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
 
         // Use the actual node size here so taller RGB Split nodes and resizable notes
         // have correctly positioned wires and selection bounds.
-        let rect_of = |position: Pos2, size: Vec2| {
-            Rect::from_min_size(pan + position.to_vec2() * z, size * z)
-        };
+        let rect_of = |position: Pos2, size: Vec2| Rect::from_min_size(pan + position.to_vec2() * z, size * z);
         let painter = ui.painter_at(area);
         // Group backdrops go under the wires and nodes
         g.draw_groups(ui, area, pan, z, graph_id, locked);
@@ -1123,12 +1199,13 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let loose = !g.links.iter().any(|&(a, b)| a % MASK == i || b % MASK == i);
             if !locked && body.drag_stopped() && !g.shaken && loose && kind == Kind::Effect {
                 let centre = rect.center();
-                let wire = g
-                    .links
-                    .iter()
-                    .copied()
-                    .filter(|l| l.1 < MASK && g.nodes[l.0 % MASK].kind != Kind::ToMask)
-                    .find(|&(a, b)| distance_to(centre, rect_of(g.nodes[a % MASK].pos, node_size(&g.nodes[a % MASK])).right_center(), rect_of(g.nodes[b % MASK].pos, node_size(&g.nodes[b % MASK])).left_center()) < 30.0 * z);
+                let wire = g.links.iter().copied().filter(|l| l.1 < MASK && g.nodes[l.0 % MASK].kind != Kind::ToMask).find(|&(a, b)| {
+                    distance_to(
+                        centre,
+                        rect_of(g.nodes[a % MASK].pos, node_size(&g.nodes[a % MASK])).right_center(),
+                        rect_of(g.nodes[b % MASK].pos, node_size(&g.nodes[b % MASK])).left_center(),
+                    ) < 30.0 * z
+                });
                 if let Some((a, b)) = wire {
                     g.insert(i, a, b);
                 }
@@ -1171,18 +1248,15 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             if kind == Kind::Gradient && !locked && area.contains_rect(rect) {
                 let mut radial = g.nodes[i].params["radial"].as_bool().unwrap_or(false);
 
-                egui::Area::new(graph_id.with(("gradient_type", i)))
-                    .order(egui::Order::Middle)
-                    .fixed_pos(rect.left_center() + vec2(8.0, -8.0))
-                    .show(ui.ctx(), |ui| {
-                        egui::ComboBox::from_id_salt(i)
-                            .width(70.0)
-                            .selected_text(if radial { "Radial" } else { "Linear" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut radial, false, "Linear");
-                                ui.selectable_value(&mut radial, true, "Radial");
-                            });
-                    });
+                egui::Area::new(graph_id.with(("gradient_type", i))).order(egui::Order::Middle).fixed_pos(rect.left_center() + vec2(8.0, -8.0)).show(
+                    ui.ctx(),
+                    |ui| {
+                        egui::ComboBox::from_id_salt(i).width(70.0).selected_text(if radial { "Radial" } else { "Linear" }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut radial, false, "Linear");
+                            ui.selectable_value(&mut radial, true, "Radial");
+                        });
+                    },
+                );
 
                 if radial != g.nodes[i].params["radial"].as_bool().unwrap_or(false) {
                     g.nodes[i].params["radial"] = json!(radial);
@@ -1439,12 +1513,28 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
                         ui.collapsing("Blur", |ui| {
                             for (label, key) in [("Fast Blur", "blur:fast"), ("Gaussian Blur", "blur:gaussian"), ("Box Blur", "blur:box")] {
-                                if ui.button(label).clicked() { new_kind = Some(key.into()); chosen = true; }
+                                if ui.button(label).clicked() {
+                                    new_kind = Some(key.into());
+                                    chosen = true;
+                                }
                             }
                         });
                         ui.collapsing("Texture", |ui| {
-                            for (label, key) in [("Perlin Noise", "perlin"), ("3D Noise", "noise3d"), ("Voronoi Texture", "voronoi"), ("Stripe Pattern", "stripe"), ("TV Static", "tv_static"), ("Checker Pattern", "checker"), ("Grid Pattern", "grid"), ("Concentric Rings", "rings"), ("Brick Pattern", "bricks")] {
-                                if ui.button(label).clicked() { new_kind = Some(format!("texture:{key}")); chosen = true; }
+                            for (label, key) in [
+                                ("Perlin Noise", "perlin"),
+                                ("3D Noise", "noise3d"),
+                                ("Voronoi Texture", "voronoi"),
+                                ("Stripe Pattern", "stripe"),
+                                ("TV Static", "tv_static"),
+                                ("Checker Pattern", "checker"),
+                                ("Grid Pattern", "grid"),
+                                ("Concentric Rings", "rings"),
+                                ("Brick Pattern", "bricks"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    new_kind = Some(format!("texture:{key}"));
+                                    chosen = true;
+                                }
                             }
                         });
                         for category in ["Tone", "Colour", "Other"] {
@@ -1464,22 +1554,31 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
                         for (name, key) in [
-                            ("Fast Blur", "blur:fast"), ("Gaussian Blur", "blur:gaussian"), ("Box Blur", "blur:box"),
-                            ("Perlin Noise", "texture:perlin"), ("3D Noise", "texture:noise3d"),
-                            ("Voronoi Texture", "texture:voronoi"), ("Stripe Pattern", "texture:stripe"),
-                            ("TV Static", "texture:tv_static"), ("Checker Pattern", "texture:checker"),
-                            ("Grid Pattern", "texture:grid"), ("Concentric Rings", "texture:rings"), ("Brick Pattern", "texture:bricks"),
+                            ("Fast Blur", "blur:fast"),
+                            ("Gaussian Blur", "blur:gaussian"),
+                            ("Box Blur", "blur:box"),
+                            ("Perlin Noise", "texture:perlin"),
+                            ("3D Noise", "texture:noise3d"),
+                            ("Voronoi Texture", "texture:voronoi"),
+                            ("Stripe Pattern", "texture:stripe"),
+                            ("TV Static", "texture:tv_static"),
+                            ("Checker Pattern", "texture:checker"),
+                            ("Grid Pattern", "texture:grid"),
+                            ("Concentric Rings", "texture:rings"),
+                            ("Brick Pattern", "texture:bricks"),
                             ("Invert", "invert"),
                         ] {
                             if name.to_lowercase().contains(&query) && ui.button(name).clicked() {
-                                new_kind = Some(key.into()); chosen = true;
+                                new_kind = Some(key.into());
+                                chosen = true;
                             }
                         }
                         for kind in AdjustmentKind::ALL {
                             let key = kind.key().to_string();
                             let name = pretty(&key);
                             if name.to_lowercase().contains(&query) && ui.button(name).clicked() {
-                                new_kind = Some(key); chosen = true;
+                                new_kind = Some(key);
+                                chosen = true;
                             }
                         }
                     });
@@ -1505,10 +1604,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
         if kind == "transform" || kind == "rgb" {
             let bounds = app.session.active().map(|st| st.doc.bounds());
             let (w, h) = bounds.map_or((1000.0, 1000.0), |r| (r.width() as f32, r.height() as f32));
-            let source = g.selected.filter(|&s| {
-                s < g.nodes.len()
-                    && !matches!(g.nodes[s].kind, Kind::Note | Kind::Above | Kind::Output)
-            });
+            let source = g.selected.filter(|&s| s < g.nodes.len() && !matches!(g.nodes[s].kind, Kind::Note | Kind::Above | Kind::Output));
             let at = g.add_at;
 
             if kind == "transform" {
@@ -1516,9 +1612,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 // insert on the default Layer -> Output wire instead of creating a dead node.
                 let wire = match g.selected {
                     Some(1) => g.links.iter().copied().find(|&(_, b)| b == 1),
-                    Some(selected) => g.links.iter().copied().find(|&(a, b)| {
-                        a % MASK == selected && b < MASK
-                    }),
+                    Some(selected) => g.links.iter().copied().find(|&(a, b)| a % MASK == selected && b < MASK),
                     None => g.links.iter().copied().find(|&(a, b)| a % MASK == 0 && b == 1),
                 };
                 g.add(Kind::Transform, "Transform", at);
@@ -1559,8 +1653,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 g.connect(new, 1);
             }
         } else if kind.starts_with("blur:") || kind == "invert" {
-            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above))
-                .unwrap_or(0);
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above)).unwrap_or(0);
             let wire = if selected == 1 {
                 g.links.iter().copied().find(|&(_, to)| to == 1)
             } else {
@@ -1586,20 +1679,19 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             let new = g.nodes.len() - 1;
             g.nodes[new].params = json!({ "kind": texture, "scale": 32.0, "seed": 1, "z": 0.0 });
             let wire = g.links.iter().copied().find(|&(_, to)| to == 1);
-            if let Some((from, to)) = wire { g.insert(new, from, to); }
-            else { g.connect(new, 1); }
-        }else if kind == "toMask" {
+            if let Some((from, to)) = wire {
+                g.insert(new, from, to);
+            } else {
+                g.connect(new, 1);
+            }
+        } else if kind == "toMask" {
             let at = g.add_at;
-            let selected = g.selected.filter(|&i| {
-                i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)
-            }).unwrap_or(0);
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)).unwrap_or(0);
             g.add(Kind::ToMask, "To Mask", at);
             g.connect(selected, g.nodes.len() - 1);
         } else if kind == "blackWhite" {
             let at = g.add_at;
-            let selected = g.selected.filter(|&i| {
-                i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)
-            }).unwrap_or(0);
+            let selected = g.selected.filter(|&i| i < g.nodes.len() && !matches!(g.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)).unwrap_or(0);
             let wire = g.links.iter().copied().find(|&(from, to)| from % MASK == selected && to < MASK);
             g.add(Kind::BlackWhite, "Black & White", at);
             let new = g.nodes.len() - 1;
@@ -1619,9 +1711,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                     let new = g.nodes.len() - 1;
                     if let Some(s) = selected {
                         // Output selected: go in before it. Otherwise after the selected node
-                        let wire = g.links.iter().copied().find(|&(a, b)| {
-                            b < MASK && if s == 1 { b == 1 } else { a % MASK == s }
-                        });
+                        let wire = g.links.iter().copied().find(|&(a, b)| b < MASK && if s == 1 { b == 1 } else { a % MASK == s });
                         match wire {
                             Some((a, b)) => {
                                 let middle = (g.nodes[a % MASK].pos.to_vec2() + g.nodes[b % MASK].pos.to_vec2()) / 2.0;
@@ -1655,14 +1745,6 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             }
         }
     }
-    if let (Some(limit), Some((id, _, _))) = (set_clip, &adjust) {
-        let command = if limit { "layer.createClippingMask" } else { "layer.releaseClippingMask" };
-        if let Err(e) = app.run(command, json!({ "layer": id.0 })) {
-            app.ui.status = e;
-            app.ui.status_error = true;
-        }
-    }
-
     // After a gesture ends: remember it for undo, and tell the layer
     if !ui.input(|i| i.pointer.any_down()) {
         let now = g.snapshot();
