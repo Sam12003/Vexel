@@ -6,6 +6,22 @@ use photocraft_color::blend::BlendMode;
 use photocraft_doc::Layer;
 use photocraft_doc::graph::{MASK_OUTPUT_CHANNEL, NodeOp, OUTPUT_CHANNEL_STRIDE};
 
+/// Concentric Rings in pattern-space units. A ring occupies `thickness` after an empty `gap`;
+/// the legacy settings (no explicit thickness) derive `thickness = 1 - gap`, so period is 1
+/// and the visible band stays at the same radial phase as before.
+fn ring_pattern(ring: f32, thickness: f32, gap: f32) -> f32 {
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let thickness = if thickness.is_finite() { thickness.clamp(0.0, 2.0) } else { 0.0 };
+    if thickness <= 0.0 {
+        return 0.0;
+    }
+    let period = thickness + gap;
+    if period <= 0.0 {
+        return 0.0;
+    }
+    if ring.rem_euclid(period) >= gap { 1.0 } else { 0.0 }
+}
+
 pub(crate) fn evaluate<A: BufferAlloc>(layer: &Layer, source: &Buffer, cx: &Ctx, alloc: &A) -> Result<Buffer, A::Error> {
     let count = layer.nodes.nodes.len();
     // Each node can be evaluated as its normal Image output or as one of the
@@ -283,7 +299,7 @@ fn run<A: BufferAlloc>(
                     "grid" => if x - x.floor() < s.gap || y - y.floor() < s.gap { 0.0 } else { 1.0 },
                     "rings" => {
                         let ring = (x * x + y * y).sqrt() * 0.5;
-                        if ring - ring.floor() > s.gap { 1.0 } else { 0.0 }
+                        ring_pattern(ring, s.effective_ring_thickness(), s.gap)
                     }
                     "bricks" => {
                         let row = y.floor() as i32;
@@ -330,14 +346,14 @@ fn run<A: BufferAlloc>(
             }
         }
 
-        NodeOp::TextureCoordinate { .. } => {
+        NodeOp::TextureCoordinate { x, y, rotation, scale_x, scale_y, .. } => {
             let rect = result.rect;
             let row = rect.width().max(1) as usize;
             for (index, pixel) in result.px.iter_mut().enumerate() {
-                let x = rect.x0 + (index % row) as i32;
-                let y = rect.y0 + (index / row) as i32;
-                let [u, v] = uv_at_pixel(x, y, cx.canvas);
-                *pixel = [u, v, 0.0, 1.0];
+                let px = rect.x0 + (index % row) as i32;
+                let py = rect.y0 + (index / row) as i32;
+                let uv = map_coordinate(uv_at_pixel(px, py, cx.canvas), *x, *y, *rotation, *scale_x, *scale_y, 1.0);
+                *pixel = [uv[0], uv[1], 0.0, 1.0];
             }
         }
         NodeOp::Mapping { x, y, rotation, scale_x, scale_y, aspect_ratio } => {
@@ -636,5 +652,283 @@ mod coordinate_tests {
         let aspect = map_coordinate([1.0, 0.5], 0.0, 0.0, 0.0, 1.0, 1.0, 2.0);
         close(aspect[0], 1.5);
         close(aspect[1], 0.5);
+    }
+
+    use super::{evaluate, ring_pattern};
+    use crate::ctx::Ctx;
+    use crate::{Buffer, InfallibleBufferAlloc, pattern};
+    use photocraft_color::{ColorMode, PixelFormat, SampleType};
+    use photocraft_doc::graph::{ColorRampSettings, GraphNode, NodeGraph, NodeOp, TextureSettings};
+    use photocraft_doc::{Document, Layer};
+    use photocraft_geom::Size;
+
+    fn node(op: NodeOp, input: Option<usize>) -> GraphNode {
+        GraphNode {
+            op,
+            input,
+            top: None,
+            mask: None,
+            off: false,
+            note: String::new(),
+            style: String::new(),
+            group: String::new(),
+        }
+    }
+
+    fn texture_op(kind: &str, settings: TextureSettings) -> NodeOp {
+        NodeOp::Texture { kind: kind.into(), scale: 32.0, seed: 1, z: 0.0, settings }
+    }
+
+    fn render_graph(graph: NodeGraph, canvas: Size, rect: Rect) -> Buffer {
+        let doc = Document::new("coordinate-tests", canvas, ColorMode::Rgb, SampleType::U8);
+        let patterns = pattern::PreparedPatterns::new(&[], pattern::PREPARED_PATTERN_BYTES);
+        let cx = Ctx::for_doc(&doc, &patterns);
+        let source = Buffer { rect, px: vec![[1.0; 4]; rect.width() as usize * rect.height() as usize] };
+        let mut layer = Layer::raster("graph", PixelFormat::RGBA8);
+        layer.nodes = graph;
+        evaluate(&layer, &source, &cx, &InfallibleBufferAlloc).unwrap()
+    }
+
+    fn texture_graph(kind: &str, settings: TextureSettings) -> NodeGraph {
+        NodeGraph { nodes: vec![node(texture_op(kind, settings), None)], output: Some(0), output_mask: None }
+    }
+
+    fn texture_coordinate(x: f32, y: f32, rotation: f32, scale_x: f32, scale_y: f32) -> NodeOp {
+        NodeOp::TextureCoordinate { coordinate: "UV".into(), x, y, rotation, scale_x, scale_y }
+    }
+
+    fn mapped_texture_graph(kind: &str, settings: TextureSettings, mapping: [f32; 6]) -> NodeGraph {
+        let [x, y, rotation, scale_x, scale_y, aspect_ratio] = mapping;
+        NodeGraph {
+            nodes: vec![
+                node(texture_coordinate(0.0, 0.0, 0.0, 1.0, 1.0), None),
+                node(NodeOp::Mapping { x, y, rotation, scale_x, scale_y, aspect_ratio }, Some(0)),
+                node(texture_op(kind, settings), Some(1)),
+            ],
+            output: Some(2),
+            output_mask: None,
+        }
+    }
+
+    fn coordinate_texture_graph(kind: &str, settings: TextureSettings, transform: [f32; 5]) -> NodeGraph {
+        let [x, y, rotation, scale_x, scale_y] = transform;
+        NodeGraph {
+            nodes: vec![
+                node(texture_coordinate(x, y, rotation, scale_x, scale_y), None),
+                node(texture_op(kind, settings), Some(0)),
+            ],
+            output: Some(1),
+            output_mask: None,
+        }
+    }
+
+    #[test]
+    fn rings_gap_and_thickness_change_only_their_own_dimension() {
+        // Format: gap, thickness, sample positions in one ring period, expected mask.
+        let base_gap = 0.2;
+        let base_thickness = 0.4;
+        for ring in [0.0, 0.19, 0.2, 0.39, 0.4, 0.59, 0.6, 0.61] {
+            assert_eq!(ring_pattern(ring, base_thickness, base_gap), if ring >= 0.2 && ring < 0.6 { 1.0 } else { 0.0 });
+        }
+
+        let thicker = 0.65;
+        for ring in [0.0, 0.19, 0.2, 0.39, 0.4, 0.59, 0.6, 0.84, 0.85] {
+            assert_eq!(ring_pattern(ring, thicker, base_gap), if ring >= 0.2 && ring < 0.2 + thicker { 1.0 } else { 0.0 });
+        }
+
+        let wider_gap = 0.35;
+        for ring in [0.0, 0.34, 0.35, 0.5, 0.74, 0.75, 0.76] {
+            assert_eq!(ring_pattern(ring, base_thickness, wider_gap), if ring >= wider_gap && ring < wider_gap + base_thickness { 1.0 } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn rings_evaluator_responds_to_thickness_and_gap_independently() {
+        let rect = Rect::from_xywh(0, 0, 48, 1);
+        let canvas = Size::new(48, 1);
+        let base = TextureSettings { gap: 0.2, ring_thickness: Some(0.4), ..TextureSettings::default() };
+        let thicker = TextureSettings { ring_thickness: Some(0.65), ..base.clone() };
+        let wider_gap = TextureSettings { gap: 0.35, ..base.clone() };
+        let render = |settings| render_graph(texture_graph("rings", settings), canvas, rect).px.clone();
+        let (base, thicker, wider_gap) = (render(base), render(thicker), render(wider_gap));
+        assert_ne!(base, thicker, "changing thickness must change ring width");
+        assert_ne!(base, wider_gap, "changing gap must change spacing");
+        assert_ne!(thicker, wider_gap, "independent controls produce independent patterns");
+    }
+
+    #[test]
+    fn mapping_identity_matches_unmapped_coordinates() {
+        let canvas = Size::new(32, 24);
+        let rect = Rect::from_xywh(0, 0, 32, 24);
+        let settings = TextureSettings::default();
+        let direct = render_graph(mapped_texture_graph("voronoi", settings.clone(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), canvas, rect);
+        let unmapped = render_graph(
+            NodeGraph {
+                nodes: vec![
+                    node(texture_coordinate(0.0, 0.0, 0.0, 1.0, 1.0), None),
+                    node(texture_op("voronoi", settings), Some(0)),
+                ],
+                output: Some(1),
+                output_mask: None,
+            },
+            canvas,
+            rect,
+        );
+        assert_eq!(direct.px, unmapped.px, "default Mapping must be an identity transform");
+    }
+
+    #[test]
+    fn every_procedural_texture_consumes_mapped_coordinates() {
+        let canvas = Size::new(40, 32);
+        let rect = Rect::from_xywh(0, 0, 40, 32);
+        let identity = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let moved = [0.31, -0.17, 0.0, 1.0, 1.0, 1.0];
+        for kind in ["perlin", "noise3d", "voronoi", "stripe", "tv_static", "checker", "grid", "rings", "bricks"] {
+            let settings = TextureSettings::default();
+            let a = render_graph(mapped_texture_graph(kind, settings.clone(), identity), canvas, rect);
+            let b = render_graph(mapped_texture_graph(kind, settings, moved), canvas, rect);
+            assert_ne!(a.px, b.px, "{kind} ignored Mapping offset");
+        }
+    }
+
+    #[test]
+    fn mapping_rotation_scale_and_aspect_change_visible_output() {
+        let canvas = Size::new(40, 40);
+        let rect = Rect::from_xywh(0, 0, 40, 40);
+        let settings = TextureSettings::default();
+        let base = render_graph(mapped_texture_graph("voronoi", settings.clone(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), canvas, rect);
+        for mapping in [
+            [0.0, 0.0, 17.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 1.7, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 1.7, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.7],
+        ] {
+            let changed = render_graph(mapped_texture_graph("voronoi", settings.clone(), mapping), canvas, rect);
+            assert_ne!(base.px, changed.px, "mapping {mapping:?} had no visible effect");
+        }
+    }
+
+    #[test]
+    fn texture_coordinate_controls_change_plugged_texture_output() {
+        let canvas = Size::new(40, 40);
+        let rect = Rect::from_xywh(0, 0, 40, 40);
+        let settings = TextureSettings::default();
+        let base = render_graph(coordinate_texture_graph("voronoi", settings.clone(), [0.0, 0.0, 0.0, 1.0, 1.0]), canvas, rect);
+        for transform in [
+            [0.31, 0.0, 0.0, 1.0, 1.0],
+            [0.0, -0.17, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 17.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 1.7, 1.0],
+            [0.0, 0.0, 0.0, 1.0, 1.7],
+        ] {
+            let changed = render_graph(coordinate_texture_graph("voronoi", settings.clone(), transform), canvas, rect);
+            assert_ne!(base.px, changed.px, "Texture Coordinate transform {transform:?} had no visible effect");
+        }
+    }
+
+    #[test]
+    fn every_procedural_texture_consumes_texture_coordinate_transform() {
+        let canvas = Size::new(40, 32);
+        let rect = Rect::from_xywh(0, 0, 40, 32);
+        for kind in ["perlin", "noise3d", "voronoi", "stripe", "tv_static", "checker", "grid", "rings", "bricks"] {
+            let settings = TextureSettings::default();
+            let base = render_graph(coordinate_texture_graph(kind, settings.clone(), [0.0, 0.0, 0.0, 1.0, 1.0]), canvas, rect);
+            let moved = render_graph(coordinate_texture_graph(kind, settings, [0.31, -0.17, 0.0, 1.0, 1.0]), canvas, rect);
+            assert_ne!(base.px, moved.px, "{kind} ignored the Texture Coordinate transform");
+        }
+    }
+
+    #[test]
+    fn texture_coordinate_transform_has_no_tile_seams() {
+        let size = Size::new(48, 32);
+        let settings = TextureSettings::default();
+        let transform = [0.13, -0.07, 23.0, 1.4, 0.8];
+        let full = render_graph(coordinate_texture_graph("voronoi", settings.clone(), transform), size, Rect::from_xywh(0, 0, 48, 32));
+        let left = render_graph(coordinate_texture_graph("voronoi", settings.clone(), transform), size, Rect::from_xywh(0, 0, 24, 32));
+        let right = render_graph(coordinate_texture_graph("voronoi", settings, transform), size, Rect::from_xywh(24, 0, 48, 32));
+        for y in 0..32 {
+            for x in 0..48 {
+                let tiled = if x < 24 { left.get(x, y) } else { right.get(x, y) };
+                let whole = full.get(x, y);
+                for channel in 0..4 {
+                    close(tiled[channel], whole[channel]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coordinate_pipeline_has_no_tile_seams() {
+        let size = Size::new(48, 32);
+        let full = render_graph(mapped_texture_graph("voronoi", TextureSettings::default(), [0.13, -0.07, 23.0, 1.4, 0.8, 1.2]), size, Rect::from_xywh(0, 0, 48, 32));
+        let left = render_graph(mapped_texture_graph("voronoi", TextureSettings::default(), [0.13, -0.07, 23.0, 1.4, 0.8, 1.2]), size, Rect::from_xywh(0, 0, 24, 32));
+        let right = render_graph(mapped_texture_graph("voronoi", TextureSettings::default(), [0.13, -0.07, 23.0, 1.4, 0.8, 1.2]), size, Rect::from_xywh(24, 0, 48, 32));
+        for y in 0..32 {
+            for x in 0..48 {
+                let tiled = if x < 24 { left.get(x, y) } else { right.get(x, y) };
+                let whole = full.get(x, y);
+                for channel in 0..4 {
+                    close(tiled[channel], whole[channel]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unconnected_textures_keep_their_original_document_pixel_behaviour() {
+        let canvas = Size::new(32, 24);
+        let rect = Rect::from_xywh(0, 0, 32, 24);
+        for kind in ["perlin", "noise3d", "voronoi", "stripe", "tv_static", "checker", "grid", "rings", "bricks"] {
+            let settings = TextureSettings::default();
+            let floating = render_graph(texture_graph(kind, settings.clone()), canvas, rect);
+            let wired_to_image = render_graph(
+                NodeGraph {
+                    nodes: vec![node(NodeOp::Source, None), node(texture_op(kind, settings), Some(0))],
+                    output: Some(1),
+                    output_mask: None,
+                },
+                canvas,
+                rect,
+            );
+            assert_eq!(floating.px, wired_to_image.px, "{kind} changed when an ordinary image input was connected");
+            let mapped = render_graph(mapped_texture_graph(kind, TextureSettings::default(), [0.2, 0.1, 0.0, 1.0, 1.0, 1.0]), canvas, rect);
+            assert_ne!(floating.px, mapped.px, "{kind} should use coordinates when coordinate data is connected");
+        }
+    }
+
+    #[test]
+    fn color_ramp_evaluator_matches_the_same_sampling_used_by_the_preview() {
+        let canvas = Size::new(32, 8);
+        let rect = Rect::from_xywh(0, 0, 32, 8);
+        let ramp = ColorRampSettings {
+            stops: vec![
+                photocraft_doc::graph::ColorRampStop { position: 0.0, color: [0.05, 0.2, 0.8, 1.0] },
+                photocraft_doc::graph::ColorRampStop { position: 0.5, color: [0.9, 0.1, 0.2, 1.0] },
+                photocraft_doc::graph::ColorRampStop { position: 0.5, color: [0.1, 0.8, 0.3, 1.0] },
+                photocraft_doc::graph::ColorRampStop { position: 1.0, color: [0.95, 0.9, 0.1, 1.0] },
+            ],
+            interpolation: "smooth".into(),
+            reverse: false,
+        };
+        let pattern = render_graph(texture_graph("perlin", TextureSettings::default()), canvas, rect);
+        let ramped = render_graph(
+            NodeGraph {
+                nodes: vec![
+                    node(texture_op("perlin", TextureSettings::default()), None),
+                    node(NodeOp::ColorRamp { settings: ramp.clone() }, Some(0)),
+                ],
+                output: Some(1),
+                output_mask: None,
+            },
+            canvas,
+            rect,
+        );
+        for (input, actual) in pattern.px.iter().zip(&ramped.px) {
+            let luminance = 0.299 * input[0] + 0.587 * input[1] + 0.114 * input[2];
+            let expected = ramp.sample(luminance);
+            for channel in 0..4 {
+                close(actual[channel], expected[channel]);
+            }
+        }
     }
 }

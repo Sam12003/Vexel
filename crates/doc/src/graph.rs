@@ -41,9 +41,20 @@ pub enum NodeOp {
         settings: TextureSettings,
     },
     /// Normalized UV coordinates for the current 2D document canvas.
+    /// The transform defaults to identity so older saved nodes keep their output.
     TextureCoordinate {
         #[serde(default = "default_coordinate")]
         coordinate: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        rotation: f32,
+        #[serde(default = "default_transform_scale")]
+        scale_x: f32,
+        #[serde(default = "default_transform_scale")]
+        scale_y: f32,
     },
     /// Affine transform of a normalized coordinate input (RG channels).
     Mapping {
@@ -65,6 +76,10 @@ pub enum NodeOp {
 
 fn default_coordinate() -> String {
     "uv".into()
+}
+
+fn default_transform_scale() -> f32 {
+    1.0
 }
 
 /// Colour stops and interpolation for a Color Ramp node.
@@ -169,6 +184,10 @@ pub struct TextureSettings {
     pub distortion: f32,
     pub contrast: f32,
     pub gap: f32,
+    /// Concentric Rings only: visible ring width in pattern-space units.
+    /// Older saved nodes omit this; `effective_ring_thickness` derives their legacy width from `gap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_thickness: Option<f32>,
     /// Stripe Pattern only: visible stripe width in pattern-space units.
     pub stripe_width: f32,
     pub brick_width: f32,
@@ -191,12 +210,28 @@ impl Default for TextureSettings {
             distortion: 0.0,
             contrast: 1.0,
             gap: 0.08,
+            ring_thickness: Some(0.92),
             stripe_width: 0.08,
             brick_width: 1.0,
             row_offset: 0.5,
             variation: 0.0,
             randomness: 1.0,
             edges: false,
+        }
+    }
+}
+
+impl TextureSettings {
+    /// Ring width used by the evaluator. Explicit values are clamped to the supported range;
+    /// nodes saved before `ring_thickness` existed keep their old visible width (`1 - gap`).
+    pub fn effective_ring_thickness(&self) -> f32 {
+        match self.ring_thickness {
+            Some(thickness) if thickness.is_finite() => thickness.clamp(0.0, 2.0),
+            Some(_) => 0.0,
+            None => {
+                let gap = if self.gap.is_finite() { self.gap.max(0.0) } else { 0.0 };
+                (1.0 - gap).clamp(0.0, 2.0)
+            }
         }
     }
 }
@@ -302,6 +337,40 @@ mod color_ramp_tests {
         let value = ramp.sample(0.7);
         assert_eq!(value, [0.0, 1.0, 0.0, 0.5]);
     }
+
+    #[test]
+    fn duplicate_and_nearly_identical_positions_sample_without_panicking() {
+        let ramp = ColorRampSettings {
+            stops: vec![
+                ColorRampStop { position: 0.0, color: [0.0, 0.0, 0.0, 1.0] },
+                ColorRampStop { position: 0.5, color: [1.0, 0.0, 0.0, 1.0] },
+                ColorRampStop { position: 0.5, color: [0.0, 1.0, 0.0, 1.0] },
+                ColorRampStop { position: 0.5 + f32::EPSILON, color: [0.0, 0.0, 1.0, 1.0] },
+                ColorRampStop { position: 1.0, color: [1.0, 1.0, 1.0, 1.0] },
+            ],
+            interpolation: "smooth".into(),
+            reverse: false,
+        };
+        for t in [0.0, 0.499, 0.5, 0.500_001, 0.500_01, 1.0] {
+            let sample = ramp.sample(t);
+            assert!(sample.iter().all(|value| value.is_finite()), "non-finite sample at {t}");
+        }
+        assert_eq!(ramp.sample(0.5), [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn older_saved_ramps_still_load_with_existing_defaults() {
+        let old = r#"{"stops":[{"position":0.0,"color":[1.0,0.0,0.0,1.0]},{"position":1.0,"color":[0.0,0.0,1.0,1.0]}]}"#;
+        let ramp: ColorRampSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(ramp.stops.len(), 2);
+        assert_eq!(ramp.interpolation, "linear");
+        assert!(!ramp.reverse);
+        assert_eq!(ramp.sample(0.0), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ramp.sample(1.0), [0.0, 0.0, 1.0, 1.0]);
+
+        let legacy_empty: ColorRampSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_empty, ColorRampSettings::default());
+    }
 }
 
 #[cfg(test)]
@@ -310,7 +379,14 @@ mod coordinate_node_serialization_tests {
 
     #[test]
     fn texture_coordinate_and_mapping_round_trip_all_settings() {
-        let coordinate = NodeOp::TextureCoordinate { coordinate: "uv".into() };
+        let coordinate = NodeOp::TextureCoordinate {
+            coordinate: "uv".into(),
+            x: 0.25,
+            y: -0.5,
+            rotation: 30.0,
+            scale_x: 2.0,
+            scale_y: 0.5,
+        };
         let decoded: NodeOp = serde_json::from_str(&serde_json::to_string(&coordinate).unwrap()).unwrap();
         assert_eq!(decoded, coordinate);
 
@@ -324,5 +400,56 @@ mod coordinate_node_serialization_tests {
         };
         let decoded: NodeOp = serde_json::from_str(&serde_json::to_string(&mapping).unwrap()).unwrap();
         assert_eq!(decoded, mapping);
+    }
+
+    #[test]
+    fn older_texture_coordinates_load_with_identity_transform() {
+        let legacy: NodeOp = serde_json::from_str(r#"{"TextureCoordinate":{"coordinate":"uv"}}"#).unwrap();
+        assert_eq!(
+            legacy,
+            NodeOp::TextureCoordinate {
+                coordinate: "uv".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod ring_settings_tests {
+    use super::TextureSettings;
+
+    #[test]
+    fn ring_thickness_and_gap_serialize_independently() {
+        let settings = TextureSettings { gap: 0.2, ring_thickness: Some(0.4), ..TextureSettings::default() };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"ring_thickness\":0.4"));
+        assert!(json.contains("\"gap\":0.2"));
+        let decoded: TextureSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, settings);
+        assert_eq!(decoded.effective_ring_thickness(), 0.4);
+    }
+
+    #[test]
+    fn legacy_rings_without_thickness_keep_old_gap_derived_width() {
+        let legacy: TextureSettings = serde_json::from_str(r#"{"gap":0.25}"#).unwrap();
+        assert_eq!(legacy.ring_thickness, None);
+        assert!((legacy.effective_ring_thickness() - 0.75).abs() < 1e-6);
+
+        let resaved = serde_json::to_string(&legacy).unwrap();
+        assert!(!resaved.contains("ring_thickness"), "legacy sentinel stays omitted until edited");
+        let decoded: TextureSettings = serde_json::from_str(&resaved).unwrap();
+        assert_eq!(decoded, legacy);
+    }
+
+    #[test]
+    fn new_rings_default_to_thickness_092_and_gap_008() {
+        let settings = TextureSettings::default();
+        assert_eq!(settings.gap, 0.08);
+        assert_eq!(settings.ring_thickness, Some(0.92));
     }
 }

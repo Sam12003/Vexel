@@ -10,9 +10,11 @@
 use crate::PhotocraftApp;
 use crate::theme::Tokens;
 use craft::imaging::ui::adjust::AdjustmentKind;
+use craft::ui::choice::Switch;
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Key, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use photocraft_doc::LayerContent;
-use photocraft_doc::graph::{MASK_OUTPUT_CHANNEL, NodeGraph, NodeOp, OUTPUT_CHANNEL_STRIDE};
+use photocraft_doc::graph::{ColorRampSettings, ColorRampStop, MASK_OUTPUT_CHANNEL, NodeGraph, NodeOp, OUTPUT_CHANNEL_STRIDE};
 use serde_json::{Value, json};
 
 const BAR: f32 = 32.0;
@@ -45,6 +47,82 @@ fn setting(ui: &mut Ui, params: &mut Value, key: &str, label: &str, default: f64
     if ui.add(egui::Slider::new(&mut value, range)).changed() {
         params[key] = json!(value);
     }
+}
+
+fn clamp_ramp_position(position: f32) -> f32 {
+    if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+fn ramp_position_at_x(x: f32, left: f32, width: f32) -> f32 {
+    if width <= 0.0 { 0.0 } else { clamp_ramp_position((x - left) / width) }
+}
+
+fn ramp_handle_x(position: f32, left: f32, width: f32) -> f32 {
+    left + clamp_ramp_position(position) * width.max(0.0)
+}
+
+fn ramp_color(color: [f32; 4]) -> Color32 {
+    let channel = |v: f32| {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        (v * 255.0).round() as u8
+    };
+    Color32::from_rgba_unmultiplied(channel(color[0]), channel(color[1]), channel(color[2]), channel(color[3]))
+}
+
+fn normalize_ramp_stops(ramp: &mut ColorRampSettings, selected: Option<usize>) -> Option<usize> {
+    for stop in &mut ramp.stops {
+        stop.position = clamp_ramp_position(stop.position);
+        for channel in &mut stop.color {
+            *channel = if channel.is_finite() { channel.clamp(0.0, 1.0) } else { 0.0 };
+        }
+    }
+    sort_ramp_stops(ramp, selected)
+}
+
+/// Stable-sort stops by position and return the selected stop's new index.
+/// The original index tags each stop, so equal positions preserve their order and selection.
+fn sort_ramp_stops(ramp: &mut ColorRampSettings, selected: Option<usize>) -> Option<usize> {
+    let selected = selected.filter(|&i| i < ramp.stops.len());
+    let mut tagged: Vec<(usize, ColorRampStop)> = ramp.stops.drain(..).enumerate().collect();
+    tagged.sort_by(|a, b| a.1.position.total_cmp(&b.1.position));
+    let new_selected = selected.and_then(|old| tagged.iter().position(|(index, _)| *index == old));
+    ramp.stops.extend(tagged.into_iter().map(|(_, stop)| stop));
+    new_selected
+}
+
+fn add_ramp_stop(ramp: &mut ColorRampSettings, position: f32) -> Option<usize> {
+    let position = clamp_ramp_position(position);
+    let color = ramp.sample(position);
+    let new_index = ramp.stops.len();
+    ramp.stops.push(ColorRampStop { position, color });
+    sort_ramp_stops(ramp, Some(new_index))
+}
+
+fn move_ramp_stop(ramp: &mut ColorRampSettings, selected: Option<usize>, position: f32) -> Option<usize> {
+    let index = selected.filter(|&i| i < ramp.stops.len())?;
+    ramp.stops[index].position = clamp_ramp_position(position);
+    sort_ramp_stops(ramp, Some(index))
+}
+
+fn remove_selected_ramp_stop(ramp: &mut ColorRampSettings, selected: Option<usize>) -> Option<usize> {
+    let index = selected.filter(|&i| i < ramp.stops.len())?;
+    ramp.stops.remove(index);
+    if ramp.stops.is_empty() { None } else { Some(index.min(ramp.stops.len() - 1)) }
+}
+
+fn nearest_ramp_stop(ramp: &ColorRampSettings, pointer_x: f32, left: f32, width: f32, selected: Option<usize>, radius: f32) -> Option<usize> {
+    let selected_hit = selected.filter(|&i| i < ramp.stops.len()).filter(|&i| (ramp_handle_x(ramp.stops[i].position, left, width) - pointer_x).abs() <= radius);
+    selected_hit.or_else(|| {
+        ramp.stops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, stop)| {
+                let distance = (ramp_handle_x(stop.position, left, width) - pointer_x).abs();
+                (distance <= radius).then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    })
 }
 
 fn texture_label(kind: &str) -> &'static str {
@@ -382,12 +460,22 @@ impl Graph {
                 params["scale"] = json!(scale);
                 params["seed"] = json!(seed);
                 params["z"] = json!(z);
+                if kind == "rings" && params.get("ring_thickness").and_then(Value::as_f64).is_none() {
+                    // Older saved graphs only stored `gap`; give the ring its old visible
+                    // width explicitly so later Gap edits no longer change its thickness.
+                    let gap = params["gap"].as_f64().unwrap_or(0.08);
+                    params["ring_thickness"] = json!((1.0 - gap.max(0.0)).clamp(0.0, 1.0));
+                }
                 self.nodes[i].params = params;
             }
 
-            if let NodeOp::TextureCoordinate { ref coordinate } = n.op {
+            if let NodeOp::TextureCoordinate { ref coordinate, x, y, rotation, scale_x, scale_y } = n.op {
                 self.nodes[i] = node(Kind::TextureCoordinate, "Texture Coordinate", pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
-                self.nodes[i].params = json!({ "coordinate": coordinate });
+                self.nodes[i].params = json!({
+                    "coordinate": coordinate,
+                    "x": x, "y": y, "rotation": rotation,
+                    "scale_x": scale_x, "scale_y": scale_y
+                });
             }
 
             if let NodeOp::Mapping { x, y, rotation, scale_x, scale_y, aspect_ratio } = n.op {
@@ -489,15 +577,21 @@ impl Graph {
                     "off": n.off,
                 }),
                 Kind::Texture => {
-                    // Send every setting the node has
+                    // Send every setting the node has, plus its coordinate wire (if connected).
                     let mut entry = n.params.clone();
                     entry["op"] = json!("texture");
+                    entry["input"] = json!(from(i));
                     entry["off"] = json!(n.off);
                     entry
                 }
                 Kind::TextureCoordinate => json!({
                     "op": "textureCoordinate",
-                    "coordinate": n.params["coordinate"],
+                    "coordinate": n.params["coordinate"].as_str().unwrap_or("uv"),
+                    "x": n.params["x"].as_f64().unwrap_or(0.0),
+                    "y": n.params["y"].as_f64().unwrap_or(0.0),
+                    "rotation": n.params["rotation"].as_f64().unwrap_or(0.0),
+                    "scale_x": n.params["scale_x"].as_f64().unwrap_or(1.0),
+                    "scale_y": n.params["scale_y"].as_f64().unwrap_or(1.0),
                     "off": n.off,
                 }),
                 Kind::Mapping => json!({
@@ -675,9 +769,8 @@ fn properties_body(
     // Keep parameter keys identical to the JSON written by Graph::command().
     if !matches!(n.kind, Kind::Effect | Kind::Layer | Kind::Above | Kind::Output | Kind::Note | Kind::Adjust) {
         let mut enabled = !n.off;
-        if ui.checkbox(&mut enabled, "Enabled").changed() {
-            n.off = !enabled;
-        }
+        Switch::new(Bind::bound(&mut enabled)).label("Enabled").id_salt(graph_id.with(("enabled", i))).show(ui);
+        n.off = !enabled;
     }
     ui.add_enabled_ui(!locked, |ui| match n.kind {
         Kind::Layer => {
@@ -703,16 +796,13 @@ fn properties_body(
         Kind::Effect => {
             ui.heading(&n.name);
             let mut on = !n.off;
-            if ui.checkbox(&mut on, "Enabled").changed() {
-                n.off = !on;
-            }
+            Switch::new(Bind::bound(&mut on)).label("Enabled").id_salt(graph_id.with(("enabled", i))).show(ui);
+            n.off = !on;
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.spacing_mut().slider_width = SIDE - 110.0;
-                node_editor(app, ui, graph_id.with(("editor", i)), &n.key, &mut n.params);
-                ui.separator();
-                delete = ui.button("Delete node").clicked();
-            });
+            ui.spacing_mut().slider_width = SIDE - 110.0;
+            node_editor(app, ui, graph_id.with(("editor", i)), &n.key, &mut n.params);
+            ui.separator();
+            delete = ui.button("Delete node").clicked();
         }
         Kind::Transform => {
             ui.heading("Transform");
@@ -812,65 +902,74 @@ fn properties_body(
             let kind = n.params["kind"].as_str().unwrap_or("perlin").to_string();
             ui.heading(texture_label(&kind));
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let params = &mut n.params;
+            let params = &mut n.params;
 
-                ui.strong("Transform");
-                setting(ui, params, "x", "Position X", 0.0, -2000.0..=2000.0);
-                setting(ui, params, "y", "Position Y", 0.0, -2000.0..=2000.0);
-                setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
-                setting(ui, params, "scale", "Scale", 32.0, 2.0..=512.0);
-                setting(ui, params, "stretch", "Stretch X", 1.0, 0.1..=10.0);
+            ui.strong("Transform");
+            setting(ui, params, "x", "Position X", 0.0, -2000.0..=2000.0);
+            setting(ui, params, "y", "Position Y", 0.0, -2000.0..=2000.0);
+            setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
+            setting(ui, params, "scale", "Scale", 32.0, 2.0..=512.0);
+            setting(ui, params, "stretch", "Stretch X", 1.0, 0.1..=10.0);
 
-                ui.separator();
-                ui.strong("Pattern");
-                let mut seed = params["seed"].as_u64().unwrap_or(1) as u32;
-                if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
-                    params["seed"] = json!(seed);
+            ui.separator();
+            ui.strong("Pattern");
+            let mut seed = params["seed"].as_u64().unwrap_or(1) as u32;
+            if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
+                params["seed"] = json!(seed);
+            }
+            setting(ui, params, "distortion", "Distortion", 0.0, 0.0..=4.0);
+            setting(ui, params, "contrast", "Contrast", 1.0, 0.0..=4.0);
+
+            // Controls that only some textures use
+            match kind.as_str() {
+                "perlin" => {
+                    setting(ui, params, "detail", "Detail", 4.0, 1.0..=8.0);
+                    setting(ui, params, "roughness", "Roughness", 0.5, 0.0..=1.0);
+                    setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
                 }
-                setting(ui, params, "distortion", "Distortion", 0.0, 0.0..=4.0);
-                setting(ui, params, "contrast", "Contrast", 1.0, 0.0..=4.0);
-
-                // Controls that only some textures use
-                match kind.as_str() {
-                    "perlin" => {
-                        setting(ui, params, "detail", "Detail", 4.0, 1.0..=8.0);
-                        setting(ui, params, "roughness", "Roughness", 0.5, 0.0..=1.0);
-                        setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
-                    }
-                    "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
-                    "stripe" => {
-                        setting(ui, params, "stripe_width", "Stripe thickness", 0.08, 0.01..=2.0);
-                        setting(ui, params, "gap", "Gap", 0.08, 0.0..=2.0);
-                    },
-                    "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
-                    "rings" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
-                    "bricks" => {
-                        setting(ui, params, "brick_width", "Brick width", 1.0, 0.25..=6.0);
-                        setting(ui, params, "gap", "Mortar thickness", 0.08, 0.0..=0.4);
-                        setting(ui, params, "row_offset", "Row offset", 0.5, 0.0..=1.0);
-                        setting(ui, params, "variation", "Shade variation", 0.0, 0.0..=1.0);
-                    }
-                    "voronoi" => {
-                        setting(ui, params, "randomness", "Randomness", 1.0, 0.0..=1.0);
-                        let mut edges = params["edges"].as_bool().unwrap_or(false);
-                        if ui.checkbox(&mut edges, "Show cell edges").changed() {
-                            params["edges"] = json!(edges);
-                        }
-                    }
-                    _ => {}
+                "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
+                "stripe" => {
+                    setting(ui, params, "stripe_width", "Stripe thickness", 0.08, 0.01..=2.0);
+                    setting(ui, params, "gap", "Gap", 0.08, 0.0..=2.0);
+                },
+                "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
+                "rings" => {
+                    setting(ui, params, "ring_thickness", "Ring thickness", 0.92, 0.01..=2.0);
+                    setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95);
                 }
+                "bricks" => {
+                    setting(ui, params, "brick_width", "Brick width", 1.0, 0.25..=6.0);
+                    setting(ui, params, "gap", "Mortar thickness", 0.08, 0.0..=0.4);
+                    setting(ui, params, "row_offset", "Row offset", 0.5, 0.0..=1.0);
+                    setting(ui, params, "variation", "Shade variation", 0.0, 0.0..=1.0);
+                }
+                "voronoi" => {
+                    setting(ui, params, "randomness", "Randomness", 1.0, 0.0..=1.0);
+                    let mut edges = params["edges"].as_bool().unwrap_or(false);
+                    if ui.checkbox(&mut edges, "Show cell edges").changed() {
+                        params["edges"] = json!(edges);
+                    }
+                }
+                _ => {}
+            }
 
-                ui.separator();
-                ui.small("Connect Texture Coordinate or Mapping to drive the pattern coordinates.");
-                delete = ui.button("Delete node").clicked();
-            });
+            ui.separator();
+            ui.small("Connect Texture Coordinate or Mapping to drive the pattern coordinates.");
+            delete = ui.button("Delete node").clicked();
         }
         Kind::TextureCoordinate => {
             ui.heading("Texture Coordinate");
             n.params["coordinate"] = json!("uv");
             ui.label("UV");
-            ui.small("Normalized 0–1 coordinates across the document canvas. Tiled renders use absolute document pixels, so values stay consistent across tile boundaries.");
+            let params = &mut n.params;
+            ui.label("Transform");
+            setting(ui, params, "x", "Offset X", 0.0, -2.0..=2.0);
+            setting(ui, params, "y", "Offset Y", 0.0, -2.0..=2.0);
+            setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
+            setting(ui, params, "scale_x", "Scale X", 1.0, 0.01..=10.0);
+            setting(ui, params, "scale_y", "Scale Y", 1.0, 0.01..=10.0);
+            ui.small("Normalized 0–1 coordinates across the document canvas, transformed around its centre. The default transform is identity.");
+            ui.small("Tiled renders use absolute document pixels, so values stay consistent across tile boundaries.");
             ui.small("Output packs U in Red and V in Green.");
             delete = ui.button("Delete node").clicked();
         }
@@ -888,7 +987,12 @@ fn properties_body(
         }
         Kind::ColorRamp => {
             ui.heading("Color Ramp");
-            let mut ramp: photocraft_doc::graph::ColorRampSettings = serde_json::from_value(n.params.clone()).unwrap_or_default();
+            let mut ramp: ColorRampSettings = serde_json::from_value(n.params.clone()).unwrap_or_default();
+            let selected_id = graph_id.with(("ramp_selected", i));
+            let mut selected = ui.data_mut(|data| data.get_temp::<usize>(selected_id));
+            selected = normalize_ramp_stops(&mut ramp, selected);
+            let mut changed = false;
+
             let mut mode = ramp.interpolation.clone();
             egui::ComboBox::from_id_salt(graph_id.with(("ramp_mode", i)))
                 .selected_text(match mode.as_str() { "constant" => "Constant", "smooth" => "Smooth", _ => "Linear" })
@@ -897,67 +1001,138 @@ fn properties_body(
                     ui.selectable_value(&mut mode, "constant".into(), "Constant");
                     ui.selectable_value(&mut mode, "smooth".into(), "Smooth");
                 });
-            ramp.interpolation = mode;
-            ui.checkbox(&mut ramp.reverse, "Reverse ramp");
+            if ramp.interpolation != mode {
+                ramp.interpolation = mode;
+                changed = true;
+            }
+            changed |= ui.checkbox(&mut ramp.reverse, "Reverse ramp").changed();
 
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 28.0), Sense::hover());
-            let bands = 96;
+            let bar_height = 28.0;
+            let handle_height = 18.0;
+            let (area, response) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), bar_height + handle_height), Sense::click_and_drag());
+            let bar = Rect::from_min_max(area.min, pos2(area.right(), area.top() + bar_height));
+            let handle_radius = 8.0;
+            let handle_top = bar.bottom() - 2.0;
+
+            // One widget owns press/drag on the bar and handles, so clicks there never reach the
+            // node canvas behind this properties panel. Handle hit-testing runs before bar clicks.
+            let press = ui.input(|input| (input.pointer.primary_pressed(), input.pointer.interact_pos()));
+            if response.hovered() {
+                if let (true, Some(pos)) = press {
+                    let handle_hit = if pos.y >= handle_top && pos.y <= area.bottom() {
+                        nearest_ramp_stop(&ramp, pos.x, bar.left(), bar.width(), selected, handle_radius)
+                    } else {
+                        None
+                    };
+                    if let Some(hit) = handle_hit {
+                        selected = Some(hit);
+                    } else if bar.contains(pos) {
+                        selected = add_ramp_stop(&mut ramp, ramp_position_at_x(pos.x, bar.left(), bar.width()));
+                        changed = true;
+                    }
+                }
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let moved = move_ramp_stop(&mut ramp, selected, ramp_position_at_x(pos.x, bar.left(), bar.width()));
+                    changed |= moved.is_some();
+                    selected = moved;
+                }
+            }
+
+            let painter = ui.painter_at(area);
+            let bands = (bar.width().ceil() as usize).clamp(48, 256);
             for band in 0..bands {
                 let t = (band as f32 + 0.5) / bands as f32;
-                let c = ramp.sample(t);
-                let colour = Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8);
-                let x0 = rect.left() + rect.width() * band as f32 / bands as f32;
-                let x1 = rect.left() + rect.width() * (band + 1) as f32 / bands as f32;
-                ui.painter().rect_filled(Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())), 0.0, colour);
+                let colour = ramp_color(ramp.sample(t));
+                let x0 = bar.left() + bar.width() * band as f32 / bands as f32;
+                let x1 = bar.left() + bar.width() * (band + 1) as f32 / bands as f32;
+                painter.rect_filled(Rect::from_min_max(pos2(x0, bar.top()), pos2(x1, bar.bottom())), 0.0, colour);
+            }
+            let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+            painter.rect_stroke(bar, 2.0, Stroke::new(1.0, border), StrokeKind::Inside);
+            let accent = ui.visuals().selection.stroke.color;
+            let handle_outline = ui.visuals().widgets.inactive.fg_stroke.color;
+            for (index, stop) in ramp.stops.iter().enumerate() {
+                let x = ramp_handle_x(stop.position, bar.left(), bar.width());
+                let is_selected = selected == Some(index);
+                let half = if is_selected { 7.0 } else { 5.5 };
+                let top = bar.bottom() + 1.0;
+                let points = vec![pos2(x, top), pos2(x - half, top + 10.0), pos2(x + half, top + 10.0)];
+                let fill = ramp_color([stop.color[0], stop.color[1], stop.color[2], 1.0]);
+                let stroke = Stroke::new(if is_selected { 2.0 } else { 1.0 }, if is_selected { accent } else { handle_outline });
+                painter.add(egui::Shape::convex_polygon(points, fill, stroke));
             }
 
-            let mut remove_stop = None;
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                let count = ramp.stops.len();
-                for index in 0..count {
+            let mut delete_stop = false;
+            let mut numeric_position = None;
+            if let Some(index) = selected.filter(|&j| j < ramp.stops.len()) {
+                ui.horizontal(|ui| {
                     let stop = &mut ramp.stops[index];
-                    ui.horizontal(|ui| {
-                        let mut rgba = [
-                            (stop.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                            (stop.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                            (stop.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                            (stop.color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        ];
-                        if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
-                            stop.color = rgba.map(|v| v as f32 / 255.0);
-                        }
-                        ui.add(egui::Slider::new(&mut stop.position, 0.0..=1.0).show_value(false));
-                        ui.add(egui::DragValue::new(&mut stop.position).speed(0.01).fixed_decimals(3));
-                        stop.position = stop.position.clamp(0.0, 1.0);
-                        if ui.small_button("Remove").clicked() {
-                            remove_stop = Some(index);
-                        }
-                    });
-                }
-            });
-            if let Some(index) = remove_stop {
-                ramp.stops.remove(index);
+                    ui.label("Color");
+                    let mut rgba = [
+                        (stop.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (stop.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (stop.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (stop.color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
+                    if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                        stop.color = rgba.map(|v| v as f32 / 255.0);
+                        changed = true;
+                    }
+                    ui.label("Position");
+                    if ui.add(egui::DragValue::new(&mut stop.position).speed(0.005).fixed_decimals(3).range(0.0..=1.0)).changed() {
+                        numeric_position = Some(stop.position);
+                    }
+                    delete_stop = ui.button("Delete stop").clicked();
+                });
+            } else {
+                ui.label("Click the gradient bar to add a colour stop.");
             }
+            if let Some(position) = numeric_position {
+                selected = move_ramp_stop(&mut ramp, selected, position);
+                changed = true;
+            }
+            if delete_stop {
+                selected = remove_selected_ramp_stop(&mut ramp, selected);
+                changed = true;
+            }
+
             ui.horizontal(|ui| {
                 if ui.button("Add stop").clicked() {
-                    let mut sorted: Vec<f32> = ramp.stops.iter().map(|s| s.position.clamp(0.0, 1.0)).collect();
-                    sorted.sort_by(f32::total_cmp);
+                    let mut positions: Vec<f32> = ramp.stops.iter().map(|stop| clamp_ramp_position(stop.position)).collect();
+                    positions.sort_by(f32::total_cmp);
                     let mut edges = vec![0.0];
-                    edges.extend(sorted.into_iter().filter(|p| *p > 0.0 && *p < 1.0));
+                    edges.extend(positions.into_iter().filter(|position| *position > 0.0 && *position < 1.0));
                     edges.push(1.0);
                     let (mut best_start, mut best_end, mut best_gap) = (0.0_f32, 1.0_f32, 0.0_f32);
                     for pair in edges.windows(2) {
-                        if pair[1] - pair[0] > best_gap { best_start = pair[0]; best_end = pair[1]; best_gap = pair[1] - pair[0]; }
+                        if pair[1] - pair[0] > best_gap {
+                            best_start = pair[0];
+                            best_end = pair[1];
+                            best_gap = pair[1] - pair[0];
+                        }
                     }
-                    let position = (best_start + best_end) * 0.5;
-                    let color = ramp.sample(position);
-                    ramp.stops.push(photocraft_doc::graph::ColorRampStop { position, color });
+                    selected = add_ramp_stop(&mut ramp, (best_start + best_end) * 0.5);
+                    changed = true;
                 }
                 if ui.button("Reset").clicked() {
-                    ramp = photocraft_doc::graph::ColorRampSettings::default();
+                    ramp = ColorRampSettings::default();
+                    selected = Some(0);
+                    changed = true;
                 }
             });
+            ui.small("Click an empty part of the bar to add a stop; drag a triangle below it to move that stop.");
             ui.small("Input luminance runs from 0 at the left to 1 at the right.");
+
+            if let Some(index) = selected.filter(|&j| j < ramp.stops.len()) {
+                ui.data_mut(|data| data.insert_temp(selected_id, index));
+            } else {
+                ui.data_mut(|data| data.remove_temp::<usize>(selected_id));
+            }
+            if changed {
+                ui.ctx().request_repaint();
+            }
             n.params = serde_json::to_value(&ramp).unwrap_or_else(|_| n.params.clone());
             delete = ui.button("Delete node").clicked();
         }
@@ -992,18 +1167,16 @@ fn properties_body(
                 }
             }
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let found = app.session.active().and_then(|s| {
-                    let layer = s.doc.layer(s.active_layer?)?;
-                    match &layer.content {
-                        LayerContent::Adjustment(adj) => Some((layer.id, adj.clone())),
-                        _ => None,
-                    }
-                });
-                if let Some((id, adj)) = found {
-                    ui.push_id("vexel_layer_editor", |ui| crate::dialogs::adjust_editors::layer_editor(app, ui, id, &adj));
+            let found = app.session.active().and_then(|s| {
+                let layer = s.doc.layer(s.active_layer?)?;
+                match &layer.content {
+                    LayerContent::Adjustment(adj) => Some((layer.id, adj.clone())),
+                    _ => None,
                 }
             });
+            if let Some((id, adj)) = found {
+                ui.push_id("vexel_layer_editor", |ui| crate::dialogs::adjust_editors::layer_editor(app, ui, id, &adj));
+            }
         }
         Kind::Note => {
             ui.text_edit_multiline(&mut n.name);
@@ -1054,7 +1227,11 @@ pub(crate) fn docked_properties(app: &mut PhotocraftApp, ui: &mut Ui) {
     if let Some(selected) = ui.data_mut(|d| d.get_temp::<Option<usize>>(selected_id)) {
         g.selected = selected.filter(|&i| i < g.nodes.len());
     }
-    let (delete, set_clip) = properties_body(app, ui, graph_id, &mut g, locked, &adjust, &below, &above_names, clipped);
+    let (delete, set_clip) = egui::ScrollArea::vertical()
+        .id_salt(graph_id.with("properties_scroll"))
+        .auto_shrink([false, false])
+        .show(ui, |ui| properties_body(app, ui, graph_id, &mut g, locked, &adjust, &below, &above_names, clipped))
+        .inner;
     if delete {
         if let Some(i) = g.selected {
             g.delete(i);
@@ -1912,8 +2089,14 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                 if let Some(source) = selected.filter(|&i| matches!(g.nodes[i].kind, Kind::TextureCoordinate | Kind::Mapping)) {
                     g.connect(source, new);
                 }
-            } else if let Some(target) = selected.filter(|&i| matches!(g.nodes[i].kind, Kind::Mapping | Kind::Texture)) {
-                g.connect(new, target);
+            } else {
+                g.nodes[new].params = json!({
+                    "coordinate": "uv", "x": 0.0, "y": 0.0, "rotation": 0.0,
+                    "scale_x": 1.0, "scale_y": 1.0
+                });
+                if let Some(target) = selected.filter(|&i| matches!(g.nodes[i].kind, Kind::Mapping | Kind::Texture)) {
+                    g.connect(new, target);
+                }
             }
         } else if kind.starts_with("texture:") {
             let texture = kind.split_once(':').map(|(_, k)| k).unwrap_or("perlin");
@@ -1926,6 +2109,10 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
             g.add(Kind::Texture, texture_label(texture), g.add_at);
             let new = g.nodes.len() - 1;
             g.nodes[new].params = json!({ "kind": texture, "scale": 32.0, "seed": 1, "z": 0.0 });
+            if texture == "rings" {
+                // New nodes store both independent properties explicitly from the start.
+                g.nodes[new].params["ring_thickness"] = json!(0.92);
+            }
             if let Some((from, to)) = wire {
                 g.insert(new, from, to);
             } else {

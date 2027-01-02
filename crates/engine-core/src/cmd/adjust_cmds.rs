@@ -1895,6 +1895,7 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
                     distortion: number("distortion", 0.0),
                     contrast: number("contrast", 1.0),
                     gap: number("gap", 0.08),
+                    ring_thickness: n["ring_thickness"].as_f64().map(|v| v as f32),
                     stripe_width: number("stripe_width", 0.08),
                     brick_width: number("brick_width", 1.0),
                     row_offset: number("row_offset", 0.5),
@@ -1905,6 +1906,11 @@ fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
             },
             Some("textureCoordinate") => NodeOp::TextureCoordinate {
                 coordinate: n["coordinate"].as_str().unwrap_or("uv").to_string(),
+                x: number("x", 0.0).clamp(-100.0, 100.0),
+                y: number("y", 0.0).clamp(-100.0, 100.0),
+                rotation: number("rotation", 0.0),
+                scale_x: number("scale_x", 1.0).clamp(0.001, 10000.0),
+                scale_y: number("scale_y", 1.0).clamp(0.001, 10000.0),
             },
             Some("mapping") => NodeOp::Mapping {
                 x: number("x", 0.0).clamp(-100.0, 100.0),
