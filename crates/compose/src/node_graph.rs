@@ -105,22 +105,37 @@ fn run<A: BufferAlloc>(
             }
         }
         &NodeOp::Transform { x, y, angle, scale, width, height } => {
-            let input = alloc.clone(&result)?;
-            let area = input.rect;
-            let row = area.width() as usize;
-            let (sin, cos) = angle.to_radians().sin_cos();
-            let scale = scale.max(0.01);
-            let (cx, cy) = (width / 2.0, height / 2.0);
+            // A transform that changes nothing costs nothing.
+            let unchanged = x == 0.0 && y == 0.0 && angle == 0.0 && scale == 1.0;
 
-            for (index, pixel) in result.px.iter_mut().enumerate() {
-                // Where this pixel comes from: undo the move, the rotation, then the scale
-                let px = (area.x0 + (index % row.max(1)) as i32) as f32 + 0.5 - cx - x;
-                let py = (area.y0 + (index / row.max(1)) as i32) as f32 + 0.5 - cy - y;
-                let sx = ((px * cos + py * sin) / scale + cx).floor() as i32;
-                let sy = ((py * cos - px * sin) / scale + cy).floor() as i32;
+            if !unchanged {
+                // Keep the original picture to read from, while we write the new one.
+                let input = alloc.clone(&result)?;
+                let area = input.rect;
+                let row = (area.width() as usize).max(1);
 
-                let inside = sx >= area.x0 && sx < area.x1 && sy >= area.y0 && sy < area.y1;
-                *pixel = if inside { input.get(sx, sy) } else { [0.0; 4] };
+                // Worked out once, instead of once for every pixel.
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let scale = scale.max(0.01);
+                let (cx, cy) = (width / 2.0, height / 2.0);
+
+                // Split the picture into blocks and give them to all CPU cores.
+                const BLOCK: usize = 16 * 1024;
+
+                crate::par::for_each_chunk(&mut result.px[..], BLOCK, |block, pixels| {
+                    for (offset, pixel) in pixels.iter_mut().enumerate() {
+                        let index = block * BLOCK + offset;
+
+                        // Where this pixel comes from: undo the move, rotation and scale.
+                        let px = (area.x0 + (index % row) as i32) as f32 + 0.5 - cx - x;
+                        let py = (area.y0 + (index / row) as i32) as f32 + 0.5 - cy - y;
+                        let sx = ((px * cos + py * sin) / scale + cx).floor() as i32;
+                        let sy = ((py * cos - px * sin) / scale + cy).floor() as i32;
+
+                        let inside = sx >= area.x0 && sx < area.x1 && sy >= area.y0 && sy < area.y1;
+                        *pixel = if inside { input.get(sx, sy) } else { [0.0; 4] };
+                    }
+                });
             }
         }
         NodeOp::Adjust(adj) => match node.mask {
@@ -145,60 +160,33 @@ fn run<A: BufferAlloc>(
             if r > 0 {
                 let input = alloc.clone(&result)?;
                 let rect = input.rect;
-                let width = rect.width() as usize;
-                let height = rect.height() as usize;
                 let passes = if mode == "fast" { (*quality).clamp(1, 3) as usize } else { 1 };
+
+                // How much each neighbour counts. Gaussian favours the close ones.
+                let sigma = (r as f32 / 2.0).max(0.5);
+                let weights: Vec<f32> = (-r..=r)
+                    .map(|d| if mode == "gaussian" { (-0.5 * (d as f32 / sigma).powi(2)).exp() } else { 1.0 })
+                    .collect();
+
                 let mut current = input;
+
                 for _ in 0..passes {
-                    let mut horizontal = alloc.filled(rect, [0.0; 4])?;
-                    for y in 0..height {
-                        for x in 0..width {
-                            let mut sum = [0.0_f32; 4];
-                            let mut weight_sum = 0.0_f32;
-                            for dx in -r..=r {
-                                let sx = x as i32 + dx;
-                                if sx < 0 || sx >= width as i32 { continue; }
-                                let weight = if mode == "gaussian" {
-                                    let sigma = (r as f32 / 2.0).max(0.5);
-                                    (-0.5 * (dx as f32 / sigma).powi(2)).exp()
-                                } else { 1.0 };
-                                let pixel = current.get(rect.x0 + sx, rect.y0 + y as i32);
-                                for c in 0..4 { sum[c] += pixel[c] * weight; }
-                                weight_sum += weight;
-                            }
-                            let out = &mut horizontal.px[y * width + x];
-                            for c in 0..4 { out[c] = sum[c] / weight_sum.max(1e-6); }
-                        }
-                    }
-                    let mut vertical = alloc.filled(rect, [0.0; 4])?;
-                    for y in 0..height {
-                        for x in 0..width {
-                            let mut sum = [0.0_f32; 4];
-                            let mut weight_sum = 0.0_f32;
-                            for dy in -r..=r {
-                                let sy = y as i32 + dy;
-                                if sy < 0 || sy >= height as i32 { continue; }
-                                let weight = if mode == "gaussian" {
-                                    let sigma = (r as f32 / 2.0).max(0.5);
-                                    (-0.5 * (dy as f32 / sigma).powi(2)).exp()
-                                } else { 1.0 };
-                                let pixel = horizontal.get(rect.x0 + x as i32, rect.y0 + sy);
-                                for c in 0..4 { sum[c] += pixel[c] * weight; }
-                                weight_sum += weight;
-                            }
-                            let out = &mut vertical.px[y * width + x];
-                            for c in 0..4 { out[c] = sum[c] / weight_sum.max(1e-6); }
-                        }
-                    }
-                    current = vertical;
+                    // Blur left-to-right first, then top-to-bottom.
+                    let mut across = alloc.filled(rect, [0.0; 4])?;
+                    blur_pass(&current, &mut across, &weights, (1, 0));
+
+                    let mut down = alloc.filled(rect, [0.0; 4])?;
+                    blur_pass(&across, &mut down, &weights, (0, 1));
+
+                    current = down;
                 }
+
                 result = current;
             }
         }
-        NodeOp::Texture { kind, scale, seed, z } => {
+        NodeOp::Texture { kind, scale, seed, z, settings: s } => {
             let rect = result.rect;
             let width = rect.width() as usize;
-            let height = rect.height() as usize;
             let scale = scale.max(0.001);
             fn hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
                 let mut n = (x as u32).wrapping_mul(0x8da6_b343)
@@ -209,7 +197,8 @@ fn run<A: BufferAlloc>(
             }
             fn smooth_noise(x: f32, y: f32, z: f32, seed: u32) -> f32 {
                 let (ix, iy, iz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-                let (fx, fy, fz) = (x.fract(), y.fract(), z.fract());
+                // `x - x.floor()` stays between 0 and 1 for negative numbers too
+                let (fx, fy, fz) = (x - x.floor(), y - y.floor(), z - z.floor());
                 let fade = |v: f32| v * v * v * (v * (v * 6.0 - 15.0) + 10.0);
                 let (u, v, w) = (fade(fx), fade(fy), fade(fz));
                 let grad = |gx: i32, gy: i32, gz: i32, dx: f32, dy: f32, dz: f32| {
@@ -233,48 +222,86 @@ fn run<A: BufferAlloc>(
                 let x11 = lerp(corners[1][1][0], corners[1][1][1], u);
                 ((lerp(lerp(x00, x10, v), lerp(x01, x11, v), w) * 0.5) + 0.5).clamp(0.0, 1.0)
             }
+            let (sin, cos) = s.rotation.to_radians().sin_cos();
+            let stretch = s.stretch.max(0.01);
+            let octaves = s.detail.round().clamp(1.0, 8.0) as u32;
+
+            // Several layers of noise: each one finer and (by "roughness") weaker.
+            let layered = |x: f32, y: f32| {
+                let (mut sum, mut strength, mut size, mut total) = (0.0, 1.0, 1.0, 0.0);
+
+                for octave in 0..octaves {
+                    sum += smooth_noise(x * size, y * size, *z, seed.wrapping_add(octave)) * strength;
+                    total += strength;
+                    strength *= s.roughness.clamp(0.01, 1.0);
+                    size *= 2.0;
+                }
+                sum / total
+            };
+
             for (index, pixel) in result.px.iter_mut().enumerate() {
-                let x = (rect.x0 + (index % width.max(1)) as i32) as f32 / scale;
-                let y = (rect.y0 + (index / width.max(1)) as i32) as f32 / scale;
-                let value = match kind.as_str() {
-                    "stripe" => if (x * std::f32::consts::PI).sin() > 0.0 { 1.0 } else { 0.0 },
+                // 1. Where is this pixel in the texture? Move, rotate, then scale.
+                let dx = (rect.x0 + (index % width.max(1)) as i32) as f32 - s.x;
+                let dy = (rect.y0 + (index / width.max(1)) as i32) as f32 - s.y;
+                let mut x = (dx * cos + dy * sin) / (scale * stretch);
+                let mut y = (dy * cos - dx * sin) / scale;
+
+                // 2. Distortion pushes the position around with noise.
+                if s.distortion > 0.0 {
+                    x += (smooth_noise(x, y, 0.0, seed.wrapping_add(101)) - 0.5) * s.distortion;
+                    y += (smooth_noise(x, y, 0.0, seed.wrapping_add(202)) - 0.5) * s.distortion;
+                }
+
+                // 3. The pattern itself.
+                let raw = match kind.as_str() {
+                    "stripe" => if x * 0.5 - (x * 0.5).floor() > s.gap { 1.0 } else { 0.0 },
                     "checker" => if (x.floor() as i32 + y.floor() as i32).rem_euclid(2) == 0 { 1.0 } else { 0.0 },
-                    "grid" => {
-                        let line = x.fract() < 0.08 || y.fract() < 0.08;
-                        if line { 0.0 } else { 1.0 }
-                    }
+                    "grid" => if x - x.floor() < s.gap || y - y.floor() < s.gap { 0.0 } else { 1.0 },
                     "rings" => {
-                        let dx = x - (width as f32 / scale) * 0.5;
-                        let dy = y - (height as f32 / scale) * 0.5;
-                        if ((dx*dx + dy*dy).sqrt() * std::f32::consts::PI).sin() > 0.0 { 1.0 } else { 0.0 }
+                        let ring = (x * x + y * y).sqrt() * 0.5;
+                        if ring - ring.floor() > s.gap { 1.0 } else { 0.0 }
                     }
                     "bricks" => {
                         let row = y.floor() as i32;
-                        let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
-                        if (x + offset).fract() < 0.92 && y.fract() < 0.92 { 0.75 } else { 0.15 }
+                        let along = x / s.brick_width.max(0.1) + if row.rem_euclid(2) == 0 { 0.0 } else { s.row_offset };
+                        // The mortar is the same thickness in both directions
+                        let mortar = along - along.floor() < s.gap / s.brick_width.max(0.1) || y - y.floor() < s.gap;
+
+                        if mortar {
+                            0.15
+                        } else {
+                            0.75 + (hash3(along.floor() as i32, row, 0, *seed) - 0.5) * s.variation
+                        }
                     }
                     "tv_static" => hash3(x.floor() as i32, y.floor() as i32, 0, *seed),
                     "voronoi" => {
                         let (cx, cy) = (x.floor() as i32, y.floor() as i32);
-                        let mut nearest = 10.0_f32;
-                        for oy in -1..=1 { for ox in -1..=1 {
-                            let px = cx + ox; let py = cy + oy;
-                            let fx = px as f32 + hash3(px, py, 0, *seed);
-                            let fy = py as f32 + hash3(px, py, 1, *seed);
-                            nearest = nearest.min(((x-fx).powi(2)+(y-fy).powi(2)).sqrt());
-                        }}
-                        (nearest * 1.8).clamp(0.0, 1.0)
+                        let (mut first, mut second) = (10.0_f32, 10.0_f32);
+
+                        for oy in -1..=1 {
+                            for ox in -1..=1 {
+                                let (px, py) = (cx + ox, cy + oy);
+                                let fx = px as f32 + 0.5 + (hash3(px, py, 0, *seed) - 0.5) * s.randomness;
+                                let fy = py as f32 + 0.5 + (hash3(px, py, 1, *seed) - 0.5) * s.randomness;
+                                let distance = ((x - fx).powi(2) + (y - fy).powi(2)).sqrt();
+
+                                if distance < first {
+                                    second = first;
+                                    first = distance;
+                                } else if distance < second {
+                                    second = distance;
+                                }
+                            }
+                        }
+
+                        if s.edges { (second - first) * 2.0 } else { first * 1.8 }
                     }
                     "noise3d" => smooth_noise(x, y, *z / scale, *seed),
-                    _ => {
-                        let mut n = 0.0; let mut amp = 0.5; let mut freq = 1.0;
-                        for octave in 0..4 {
-                            n += smooth_noise(x*freq, y*freq, *z, seed.wrapping_add(octave)) * amp;
-                            amp *= 0.5; freq *= 2.0;
-                        }
-                        n.clamp(0.0, 1.0)
-                    }
+                    _ => layered(x, y),
                 };
+
+                // 4. Contrast spreads the greys away from the middle.
+                let value = ((raw - 0.5) * s.contrast + 0.5).clamp(0.0, 1.0);
                 *pixel = [value, value, value, 1.0];
             }
         }
@@ -316,25 +343,119 @@ fn run<A: BufferAlloc>(
     Ok(result)
 }
 
-/// A transform needs pixels from outside the piece being drawn, so work on the whole canvas.
-pub(crate) fn work_area(layer: &Layer, rect: photocraft_geom::Rect) -> photocraft_geom::Rect {
-    let mut area = rect;
+/// One blur direction. `step` is (1, 0) for sideways or (0, 1) for up and down.
+fn blur_pass(input: &Buffer, output: &mut Buffer, weights: &[f32], step: (i32, i32)) {
+    const BLOCK: usize = 8 * 1024;
 
-    let mut padding = 0_i32;
-    for node in &layer.nodes.nodes {
-        match &node.op {
-            NodeOp::Transform { width, height, .. } => {
-                area = photocraft_geom::Rect::new(area.x0.min(0), area.y0.min(0), area.x1.max(*width as i32), area.y1.max(*height as i32));
+    let area = input.rect;
+    let row = (area.width() as usize).max(1);
+    let radius = (weights.len() / 2) as i32;
+
+    crate::par::for_each_chunk(&mut output.px[..], BLOCK, |block, pixels| {
+        for (offset, pixel) in pixels.iter_mut().enumerate() {
+            let index = block * BLOCK + offset;
+            let x = area.x0 + (index % row) as i32;
+            let y = area.y0 + (index / row) as i32;
+
+            let mut colour = [0.0_f32; 3];
+            let mut alpha = 0.0_f32;
+            let mut total = 0.0_f32;
+
+            for (k, weight) in weights.iter().enumerate() {
+                let d = k as i32 - radius;
+                let (sx, sy) = (x + d * step.0, y + d * step.1);
+
+                if sx < area.x0 || sx >= area.x1 || sy < area.y0 || sy >= area.y1 {
+                    continue;
+                }
+
+                let p = input.get(sx, sy);
+
+                // Transparent pixels must not darken their neighbours,
+                // so each colour counts only as much as it is visible.
+                for c in 0..3 {
+                    colour[c] += p[c] * p[3] * weight;
+                }
+
+                alpha += p[3] * weight;
+                total += weight;
             }
-            NodeOp::Blur { radius, .. } if !node.off => padding = padding.max(radius.ceil() as i32 * 3),
-            _ => {}
+
+            if alpha > 1e-6 {
+                *pixel = [colour[0] / alpha, colour[1] / alpha, colour[2] / alpha, alpha / total];
+            } else {
+                *pixel = [0.0; 4];
+            }
+        }
+    });
+}
+
+/// Works out which pixels we must prepare to draw one piece (`rect`) of the canvas.
+///
+/// Before, a Transform made every piece prepare the WHOLE canvas. Now we only add
+/// the part of the canvas that the Transform will actually read from.
+pub(crate) fn work_area(layer: &Layer, rect: photocraft_geom::Rect) -> photocraft_geom::Rect {
+    use photocraft_geom::Rect;
+
+    // Blur reads some pixels around the edge, so it needs a border.
+    let mut border = 0_i32;
+
+    for node in &layer.nodes.nodes {
+        if let NodeOp::Blur { radius, .. } = &node.op {
+            if !node.off {
+                border = border.max(radius.ceil() as i32 * 3);
+            }
         }
     }
-    if padding > 0 {
-        area = photocraft_geom::Rect::new(area.x0 - padding, area.y0 - padding, area.x1 + padding, area.y1 + padding);
+
+    let grow = |r: Rect| Rect::new(r.x0 - border, r.y0 - border, r.x1 + border, r.y1 + border);
+    let mut area = grow(rect);
+
+    for node in &layer.nodes.nodes {
+        let NodeOp::Transform { x, y, angle, scale, width, height } = node.op else { continue };
+
+        if node.off {
+            continue;
+        }
+
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let scale = scale.max(0.01);
+        let (cx, cy) = (width / 2.0, height / 2.0);
+
+        // Send the four corners of our piece backwards through the transform.
+        let corners = [(area.x0, area.y0), (area.x1, area.y0), (area.x0, area.y1), (area.x1, area.y1)];
+
+        let sources = corners.map(|(a, b)| {
+            let px = a as f32 - cx - x;
+            let py = b as f32 - cy - y;
+            ((px * cos + py * sin) / scale + cx, (py * cos - px * sin) / scale + cy)
+        });
+
+        // The box around those corners, kept inside the canvas.
+        let mut left = f32::MAX;
+        let mut top = f32::MAX;
+        let mut right = f32::MIN;
+        let mut bottom = f32::MIN;
+
+        for (sx, sy) in sources {
+            left = left.min(sx);
+            top = top.min(sy);
+            right = right.max(sx);
+            bottom = bottom.max(sy);
+        }
+
+        let left = left.floor().clamp(0.0, width) as i32;
+        let top = top.floor().clamp(0.0, height) as i32;
+        let right = right.ceil().clamp(0.0, width) as i32;
+        let bottom = bottom.ceil().clamp(0.0, height) as i32;
+
+        // Nothing to add if the transform reads only from outside the canvas.
+        if right > left && bottom > top {
+            area = Rect::new(area.x0.min(left), area.y0.min(top), area.x1.max(right), area.y1.max(bottom));
+        }
     }
 
-    area
+    grow(area)
 }
 
 /// Cuts the finished picture back to the piece being drawn.

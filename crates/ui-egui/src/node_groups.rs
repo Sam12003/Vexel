@@ -347,6 +347,13 @@ impl Graph {
 
         let toggle = if self.nodes[i].off { "Enable" } else { "Disable" };
 
+        let can_delete = i> 1 && !matches! (
+            self.nodes[i].kind,
+            Kind::Layer
+                | Kind::Output
+                | Kind::Above
+        );
+
         // (label, can be used). The first is the top half, the second the bottom half.
         let items = [
             (toggle, matches!(
@@ -358,9 +365,13 @@ impl Graph {
                     | Kind::ToMask
                     | Kind::BlackWhite
                     | Kind::Gradient
+                    | Kind::Blur
+                    | Kind::Invert
+                    | Kind::Texture
             )),
             ("Remove from\ngroup", self.nodes[i].group.is_some()),
-            (if self.view == Some(i) { "Stop\nviewing" } else { "View" }, !matches!(self.nodes[i].kind, Kind::Note | Kind::Above | Kind::Output)),
+            (if self.view == Some(i) { "Stop\nviewing" } else { "View" }, !matches!(self.nodes[i].kind, Kind::Note | Kind::Above )),
+            ("Delete", can_delete),
         ];
 
         let mut chosen = None;
@@ -429,7 +440,9 @@ impl Graph {
         match chosen {
             Some(0) => self.nodes[i].off = !self.nodes[i].off,
             Some(1) => self.leave_group(i),
-            Some(_) => self.view = if self.view == Some(i) { None } else { Some(i) },
+            Some(2) => self.view = if self.view == Some(i) { None } else { Some(i) },
+            Some(3) => self.delete(i),
+            Some(_) => {}
             None => {}
         }
 

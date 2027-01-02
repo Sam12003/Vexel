@@ -34,6 +34,17 @@ fn category_of(key: &str) -> &'static str {
     }
 }
 
+/// One labelled slider that reads and writes a node setting.
+fn setting(ui: &mut Ui, params: &mut Value, key: &str, label: &str, default: f64, range: std::ops::RangeInclusive<f64>) {
+    let mut value = params[key].as_f64().unwrap_or(default);
+
+    ui.label(label);
+
+    if ui.add(egui::Slider::new(&mut value, range)).changed() {
+        params[key] = json!(value);
+    }
+}
+
 fn texture_label(kind: &str) -> &'static str {
     match kind {
         "perlin" => "Perlin Noise",
@@ -359,9 +370,14 @@ impl Graph {
                 self.nodes[i].params = json!({ "radius": radius, "mode": mode, "quality": quality });
             }
 
-            if let NodeOp::Texture { ref kind, scale, seed, z } = n.op {
+            if let NodeOp::Texture { ref kind, scale, seed, z, ref settings } = n.op {
                 self.nodes[i] = node(Kind::Texture, texture_label(kind), pos2(40.0 + i as f32 * 190.0 - 190.0, 150.0));
-                self.nodes[i].params = json!({ "kind": kind, "scale": scale, "seed": seed, "z": z });
+                let mut params = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+                params["kind"] = json!(kind);
+                params["scale"] = json!(scale);
+                params["seed"] = json!(seed);
+                params["z"] = json!(z);
+                self.nodes[i].params = params;
             }
 
             if matches!(n.op, NodeOp::Invert) {
@@ -431,14 +447,13 @@ impl Graph {
                     "mask": from(MASK + i),
                     "off": n.off,
                 }),
-                Kind::Texture => json!({
-                    "op": "texture",
-                    "kind": n.params["kind"],
-                    "scale": n.params["scale"],
-                    "seed": n.params["seed"],
-                    "z": n.params["z"],
-                    "off": n.off,
-                }),
+                Kind::Texture => {
+                    // Send every setting the node has
+                    let mut entry = n.params.clone();
+                    entry["op"] = json!("texture");
+                    entry["off"] = json!(n.off);
+                    entry
+                }
                 Kind::Invert => json!({
                     "op": "invert",
                     "input": from(i),
@@ -887,22 +902,58 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut Ui, room: Rect) -> Rect {
                         delete = ui.button("Delete node").clicked();
                     }
                     Kind::Texture => {
-                        ui.heading(texture_label(n.params["kind"].as_str().unwrap_or("perlin")));
-                        let mut scale = n.params["scale"].as_f64().unwrap_or(32.0) as f32;
-                        if ui.add(egui::Slider::new(&mut scale, 2.0..=512.0).text("Scale")).changed() {
-                            n.params["scale"] = json!(scale);
-                        }
-                        let mut seed = n.params["seed"].as_u64().unwrap_or(1) as u32;
-                        if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
-                            n.params["seed"] = json!(seed);
-                        }
-                        if n.params["kind"] == "noise3d" {
-                            let mut z = n.params["z"].as_f64().unwrap_or(0.0) as f32;
-                            if ui.add(egui::Slider::new(&mut z, -100.0..=100.0).text("Z slice")).changed() {
-                                n.params["z"] = json!(z);
+                        let kind = n.params["kind"].as_str().unwrap_or("perlin").to_string();
+                        ui.heading(texture_label(&kind));
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let params = &mut n.params;
+
+                            ui.strong("Transform");
+                            setting(ui, params, "x", "Position X", 0.0, -2000.0..=2000.0);
+                            setting(ui, params, "y", "Position Y", 0.0, -2000.0..=2000.0);
+                            setting(ui, params, "rotation", "Rotation", 0.0, -180.0..=180.0);
+                            setting(ui, params, "scale", "Scale", 32.0, 2.0..=512.0);
+                            setting(ui, params, "stretch", "Stretch X", 1.0, 0.1..=10.0);
+
+                            ui.separator();
+                            ui.strong("Pattern");
+                            let mut seed = params["seed"].as_u64().unwrap_or(1) as u32;
+                            if ui.add(egui::DragValue::new(&mut seed).prefix("Seed ")).changed() {
+                                params["seed"] = json!(seed);
                             }
-                        }
-                        delete = ui.button("Delete node").clicked();
+                            setting(ui, params, "distortion", "Distortion", 0.0, 0.0..=4.0);
+                            setting(ui, params, "contrast", "Contrast", 1.0, 0.0..=4.0);
+
+                            // Controls that only some textures use
+                            match kind.as_str() {
+                                "perlin" => {
+                                    setting(ui, params, "detail", "Detail", 4.0, 1.0..=8.0);
+                                    setting(ui, params, "roughness", "Roughness", 0.5, 0.0..=1.0);
+                                    setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0);
+                                }
+                                "noise3d" => setting(ui, params, "z", "Z slice", 0.0, -100.0..=100.0),
+                                "stripe" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
+                                "grid" => setting(ui, params, "gap", "Line thickness", 0.08, 0.0..=0.5),
+                                "rings" => setting(ui, params, "gap", "Gap", 0.08, 0.0..=0.95),
+                                "bricks" => {
+                                    setting(ui, params, "brick_width", "Brick width", 1.0, 0.25..=6.0);
+                                    setting(ui, params, "gap", "Mortar thickness", 0.08, 0.0..=0.4);
+                                    setting(ui, params, "row_offset", "Row offset", 0.5, 0.0..=1.0);
+                                    setting(ui, params, "variation", "Shade variation", 0.0, 0.0..=1.0);
+                                }
+                                "voronoi" => {
+                                    setting(ui, params, "randomness", "Randomness", 1.0, 0.0..=1.0);
+                                    let mut edges = params["edges"].as_bool().unwrap_or(false);
+                                    if ui.checkbox(&mut edges, "Show cell edges").changed() {
+                                        params["edges"] = json!(edges);
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            ui.separator();
+                            delete = ui.button("Delete node").clicked();
+                        });
                     }
                     Kind::Invert => {
                         ui.heading("Invert");

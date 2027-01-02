@@ -28,9 +28,59 @@ pub enum NodeOp {
     /// Blur the input with a selectable kernel: fast, gaussian, or box.
     Blur { radius: f32, mode: String, quality: u8 },
     /// Procedural image generator. `kind` selects the texture algorithm.
-    Texture { kind: String, scale: f32, seed: u32, z: f32 },
+    Texture {
+        kind: String,
+        scale: f32,
+        seed: u32,
+        z: f32,
+        /// Fine controls. Older projects get the default settings.
+        #[serde(default)]
+        settings: TextureSettings,
+    },
     /// Invert node, invert the input image.
     Invert,
+}
+
+/// The fine controls shared by the procedural textures.
+#[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TextureSettings {
+    pub x: f32,
+    pub y: f32,
+    pub rotation: f32,
+    pub stretch: f32,
+    pub detail: f32,
+    pub roughness: f32,
+    pub distortion: f32,
+    pub contrast: f32,
+    pub gap: f32,
+    pub brick_width: f32,
+    pub row_offset: f32,
+    pub variation: f32,
+    pub randomness: f32,
+    /// Voronoi only: show the borders between cells.
+    pub edges: bool,
+}
+
+impl Default for TextureSettings {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            stretch: 1.0,
+            detail: 4.0,
+            roughness: 0.5,
+            distortion: 0.0,
+            contrast: 1.0,
+            gap: 0.08,
+            brick_width: 1.0,
+            row_offset: 0.5,
+            variation: 0.0,
+            randomness: 1.0,
+            edges: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, craft_ui_macros::PlainData, serde::Serialize, serde::Deserialize)]
