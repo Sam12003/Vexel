@@ -350,6 +350,7 @@ fn clear_canvas_guides(s: &mut Session) -> Result<Value> {
         doc.guides.vertical.retain(|x| in_x(*x));
         doc.guides.horizontal.retain(|y| in_y(*y));
         doc.guides.prune_colors();
+        doc.guides.prune_precision();
         Ok(())
     })?;
     Ok(json!({"cleared": n}))

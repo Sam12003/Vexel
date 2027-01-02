@@ -2144,32 +2144,45 @@ fn transform_again_params(s: &Session, ids: &[LayerId], with_background: bool) -
 /// yet well within f32 precision.
 const MAX_GUIDE_PX: f64 = 1_000_000.0;
 
+/// A parsed guide position: its pixel value and, for text input, the expression that made it.
+struct GuidePosition {
+    px: f64,
+    expression: Option<String>,
+}
+
+/// Evaluates a persisted precision guide expression against a document's current geometry.
+fn evaluate_guide_expression(expression: &str, vertical: bool, width: u32, height: u32, dpi: f64, per_inch: f64) -> Option<f64> {
+    let extent = if vertical { width } else { height } as f64;
+    let to_px = |n: f64, unit: crate::prefs::Unit| unit.to_px(n, dpi, extent, per_inch);
+    let px = crate::prefs::Unit::eval_length(expression, crate::prefs::Unit::Pixels, to_px)?;
+    (px.is_finite() && px.abs() <= MAX_GUIDE_PX).then_some(px)
+}
+
 /// A guide `position` in document pixels: a number of pixels, or text with a unit as in Photoshop's
 /// New Guide dialog ("50%", "2.5 cm", "12 pt"). Percent is of the document's width for a vertical
 /// guide and its height for a horizontal one; points and picas follow Units & Rulers › Point Size.
-/// `None` when there is no `position`.
-fn guide_position(s: &Session, p: &Value, vertical: bool) -> Result<Option<f64>> {
+/// `None` when there is no `position`. Text input is kept as a precision expression so the guide
+/// can be re-evaluated when the document is resized.
+fn guide_position(s: &Session, p: &Value, vertical: bool) -> Result<Option<GuidePosition>> {
     let Some(v) = p.get("position") else { return Ok(None) };
-    let px = match (v.as_f64(), v.as_str()) {
-        (Some(n), _) => n,
+    let (px, expression) = match (v.as_f64(), v.as_str()) {
+        (Some(n), _) => (n, None),
         (None, Some(text)) => {
             let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
-            let extent = if vertical { doc.size.width } else { doc.size.height };
             let per_inch = s.prefs().units_and_rulers.point_size.per_inch();
-            // A length, or arithmetic on lengths as Photoshop's field takes ("100% / 3", #10440).
-            let to_px = |n: f64, unit: crate::prefs::Unit| unit.to_px(n, doc.resolution_dpi as f64, extent as f64, per_inch);
-            crate::prefs::Unit::eval_length(text, crate::prefs::Unit::Pixels, to_px).ok_or_else(|| {
+            let px = evaluate_guide_expression(text, vertical, doc.size.width, doc.size.height, f64::from(doc.resolution_dpi), per_inch).ok_or_else(|| {
                 EngineError::Other(format!(
                     "`position` {text:?} is not a length: give a number of pixels, a number with px, in, cm, mm, pt, pc or %, or arithmetic on them (+ - * /)"
                 ))
-            })?
+            })?;
+            (px, Some(text.trim().to_owned()))
         }
         _ => return Err(EngineError::Other("`position` must be a number of pixels or text with a unit".into())),
     };
     if !px.is_finite() || px.abs() > MAX_GUIDE_PX {
         return Err(EngineError::Other(format!("`position` is out of range (at most {MAX_GUIDE_PX} px from the canvas origin)")));
     }
-    Ok(Some(px))
+    Ok(Some(GuidePosition { px, expression }))
 }
 
 /// Photoshop's guide colours, in its order, by the names `view.newGuide` takes: New Guide's and
@@ -2212,12 +2225,21 @@ fn edit_guide(s: &mut Session, p: &Value) -> Result<Value> {
     let index = p.get("index").and_then(Value::as_u64).ok_or(EngineError::Other("missing `index`".into()))?;
     let pos = guide_position(s, p, to)?;
     let color = guide_color(p)?;
+    let per_inch = s.prefs().units_and_rulers.point_size.per_inch();
     s.edit("Edit Selected Guides", |doc, _| {
+        let (width, height, dpi) = (doc.size.width, doc.size.height, f64::from(doc.resolution_dpi));
         let guides = &mut doc.guides;
         let list = if from { &guides.vertical } else { &guides.horizontal };
         let i = usize::try_from(index).ok().filter(|i| *i < list.len()).ok_or(EngineError::Other("no such guide".into()))?;
         let old = list[i];
-        let at = pos.unwrap_or(old);
+        let old_expression = guides.precision_expression(from, old).map(str::to_owned);
+        let at = match &pos {
+            Some(parsed) => parsed.px,
+            None => match old_expression.as_deref() {
+                Some(expression) if from != to => evaluate_guide_expression(expression, to, width, height, dpi, per_inch).unwrap_or(old),
+                _ => old,
+            },
+        };
         let rgb = color.or_else(|| guides.color(from, old));
         if from == to {
             let list = if from { &mut guides.vertical } else { &mut guides.horizontal };
@@ -2230,6 +2252,12 @@ fn edit_guide(s: &mut Session, p: &Value) -> Result<Value> {
         if rgb.is_some() {
             guides.set_color(to, at, rgb);
         }
+        if let Some(parsed) = &pos {
+            guides.set_precision_expression(to, at, parsed.expression.clone());
+        } else if let Some(expression) = old_expression {
+            guides.set_precision_expression(to, at, Some(expression));
+        }
+        guides.prune_precision();
         Ok(())
     })?;
     Ok(Value::Null)
@@ -2253,6 +2281,7 @@ fn guide_cmd(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     let color = if op == "new" { guide_color(p)? } else { None };
     let preference = crate::guide_layout::preference_color(s);
     let index = p.get("index").and_then(Value::as_u64).map(|v| v as usize);
+    let per_inch = s.prefs().units_and_rulers.point_size.per_inch();
     let label = match op {
         "new" => "New Guide",
         "move" => "Drag Guide",
@@ -2262,11 +2291,12 @@ fn guide_cmd(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
         _ => "Clear All Guides",
     };
     s.edit(label, |doc, _| {
+        let (width, height, dpi) = (doc.size.width, doc.size.height, f64::from(doc.resolution_dpi));
         let guides = &mut doc.guides;
-        let g = if vertical { &mut guides.vertical } else { &mut guides.horizontal };
         match op {
             "new" => {
-                let at = pos.ok_or(EngineError::Other("missing `position`".into()))?;
+                let at = pos.as_ref().map(|p| p.px).ok_or(EngineError::Other("missing `position`".into()))?;
+                let g = if vertical { &mut guides.vertical } else { &mut guides.horizontal };
                 // Coincident guides share a colour entry; another guide at this position
                 // keeps it unless the caller explicitly asks for a colour.
                 let color = color.or_else(|| (!g.contains(&at)).then_some(preference));
@@ -2274,36 +2304,54 @@ fn guide_cmd(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
                 if color.is_some() {
                     guides.set_color(vertical, at, color);
                 }
+                guides.set_precision_expression(vertical, at, pos.and_then(|p| p.expression));
             }
             "move" => {
-                let i = index.filter(|i| *i < g.len()).ok_or(EngineError::Other("no such guide".into()))?;
-                let to = pos.ok_or(EngineError::Other("missing `position`".into()))?;
-                let from = if to_vertical == vertical {
-                    std::mem::replace(&mut g[i], to)
-                } else {
-                    let from = g.remove(i);
-                    if to_vertical {
-                        guides.vertical.push(to)
-                    } else {
-                        guides.horizontal.push(to)
-                    }
-                    from
+                let (i, from) = {
+                    let g = if vertical { &guides.vertical } else { &guides.horizontal };
+                    let i = index.filter(|i| *i < g.len()).ok_or(EngineError::Other("no such guide".into()))?;
+                    (i, g[i])
                 };
-                // The guide takes its colour along; another guide left at the old position keeps it.
-                if let Some(rgb) = guides.color(vertical, from) {
+                let old_expression = guides.precision_expression(vertical, from).map(str::to_owned);
+                let parsed = pos.as_ref().ok_or(EngineError::Other("missing `position`".into()))?;
+                let mut to = parsed.px;
+                // An Alt-click turn (no new typed expression) keeps the expression and re-evaluates
+                // it on the new axis. A typed edit or a drag replaces/clears the expression.
+                let carried = (to_vertical != vertical && parsed.expression.is_none()).then_some(old_expression).flatten();
+                if let Some(expression) = &carried
+                    && let Some(px) = evaluate_guide_expression(expression, to_vertical, width, height, dpi, per_inch)
+                {
+                    to = px;
+                }
+                let rgb = guides.color(vertical, from);
+                if to_vertical == vertical {
+                    if vertical { guides.vertical[i] = to } else { guides.horizontal[i] = to }
+                } else {
+                    if vertical { guides.vertical.remove(i) } else { guides.horizontal.remove(i) };
+                    if to_vertical { guides.vertical.push(to) } else { guides.horizontal.push(to) }
+                }
+                // The guide takes its colour and expression along; another guide left at the old
+                // position keeps them.
+                if let Some(rgb) = rgb {
                     guides.set_color(to_vertical, to, Some(rgb));
                 }
+                let expression = parsed.expression.clone().or(carried);
+                guides.set_precision_expression(to_vertical, to, expression);
                 guides.prune_colors();
+                guides.prune_precision();
             }
             "delete" => {
+                let g = if vertical { &mut guides.vertical } else { &mut guides.horizontal };
                 let i = index.filter(|i| *i < g.len()).ok_or(EngineError::Other("no such guide".into()))?;
                 g.remove(i);
                 guides.prune_colors();
+                guides.prune_precision();
             }
             _ => {
                 guides.horizontal.clear();
                 guides.vertical.clear();
                 guides.colors.clear();
+                guides.precision.clear();
             }
         }
         Ok(())

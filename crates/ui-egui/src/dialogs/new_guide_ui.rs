@@ -19,6 +19,7 @@ use craft::ui::dialog::{DialogId, DialogResult, StackDialog};
 use craft::ui::patterns::form_dialogs::{HostRequests, HostedNewGuideDialog, NewGuideDialog, NewGuideValues};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::memory::SaveKey;
+use photocraft_engine::prefs::Unit;
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
@@ -28,6 +29,13 @@ use crate::guide_layout_ui::{guide_units, preference_rgba};
 const COMMAND: &str = "view.newGuide";
 /// Where New Guide's values are remembered between opens.
 const REMEMBER: SaveKey = SaveKey::new("craft_dialogs.photocraft.new_guide");
+
+/// Raw text for VEXEL's companion precision-position field, owned by the open guide dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrecisionDraft {
+    pub dialog: DialogId,
+    pub text: String,
+}
 
 /// `"#rrggbb"` of a guide colour, as the engine takes it.
 fn hex(color: GuideColor) -> String {
@@ -58,23 +66,26 @@ fn edit_dialog(app: &PhotocraftApp, guide: Guide) -> HostedNewGuideDialog {
 pub fn open(app: &mut PhotocraftApp) -> DialogId {
     let color = GuideColor::from_rgba(preference_rgba(app));
     let dialog = new_dialog(app, NewGuideValues::new(Axis::X, 0.0, color));
-    app.framework.dialogs.open(dialog)
+    let id = app.framework.dialogs.open(dialog);
+    app.ui.guide_precision = Some(PrecisionDraft { dialog: id, text: String::new() });
+    id
 }
 
 /// Edit Selected Guides: the dialog on the selected guide, with its orientation, position and colour (its own, or the
 /// preference colour it is drawn in).
 pub fn open_edit(app: &mut PhotocraftApp) -> Result<DialogId, String> {
     let (vertical, index) = crate::guide_select::selected(app).ok_or_else(|| "No guide is selected".to_string())?;
-    let guide = {
+    let (guide, expression) = {
         let g = &app.session.active().ok_or_else(|| "No guide is selected".to_string())?.doc.guides;
         let position = *if vertical { &g.vertical } else { &g.horizontal }.get(index).ok_or_else(|| "No guide is selected".to_string())?;
         let mut guide = Guide::new(crate::guide_select::key(vertical, index), if vertical { Axis::Y } else { Axis::X }, position);
         guide.color = g.color(vertical, position).map(|[r, g, b]| craft::theme::Rgba::rgb(r, g, b));
-        guide
+        (guide, g.precision_expression(vertical, position).unwrap_or_default().to_owned())
     };
     let values = NewGuideValues::of_guide(&guide, preference_rgba(app));
     let dialog = edit_dialog(app, guide);
     let id = app.framework.dialogs.open(dialog);
+    app.ui.guide_precision = Some(PrecisionDraft { dialog: id, text: expression });
     if let Err(error) = crate::guide_edit::begin(app, id, &values, (vertical, index)) {
         let ctx = app.ctx().clone();
         app.framework.dialogs.cancel_by_id(&ctx, id);
@@ -97,6 +108,22 @@ pub(crate) fn params(values: &NewGuideValues, edit: Option<&Target>) -> Value {
         }
         None => json!({"orientation": along, "position": values.position_px, "color": hex(values.color)}),
     }
+}
+
+/// The command parameters for `values`, with the companion field's raw expression taking
+/// precedence over the hosted dialog's evaluated pixel position.
+pub(crate) fn params_for(app: &PhotocraftApp, values: &NewGuideValues, edit: Option<&Target>) -> Value {
+    let mut p = params(values, edit);
+    if let Some(id) = dialog_id(app)
+        && let Some(draft) = app.ui.guide_precision.as_ref()
+        && draft.dialog == id
+    {
+        let expression = draft.text.trim();
+        if !expression.is_empty() {
+            p["position"] = json!(expression);
+        }
+    }
+    p
 }
 
 /// The values a finished dialog's guide stands for; a guide with no colour of its own keeps `fallback`.
@@ -127,6 +154,7 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
             // A dialog replaced by another under the same id closes with a Cancel that is not the new draft's.
             if let Some(id) = draft.filter(|id| app.framework.dialogs.get_by_id::<HostedNewGuideDialog>(*id).is_none()) {
                 crate::guide_edit::cancel(app, id);
+                app.ui.guide_precision = None;
             }
             return;
         }
@@ -139,12 +167,21 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
 /// New Guide's OK: a refused position opens the dialog again with what was typed and the engine's message.
 fn confirm_new(app: &mut PhotocraftApp, guide: &Guide) -> Result<(), String> {
     let values = values_of(guide, GuideColor::default());
-    match crate::canvas::rulers::run_adding_guides(app, COMMAND, params(&values, None)).map_err(|error| error.to_string()) {
-        Ok(_) => Ok(()),
+    let params = params_for(app, &values, None);
+    match crate::canvas::rulers::run_adding_guides(app, COMMAND, params).map_err(|error| error.to_string()) {
+        Ok(_) => {
+            app.ui.guide_precision = None;
+            Ok(())
+        }
         Err(error) => {
             let mut again = new_dialog(app, values);
             again.set_error(Some(Label::from(error.clone())));
-            app.framework.dialogs.open(again);
+            let id = app.framework.dialogs.open(again);
+            if let Some(draft) = app.ui.guide_precision.as_mut() {
+                draft.dialog = id;
+            } else {
+                app.ui.guide_precision = Some(PrecisionDraft { dialog: id, text: String::new() });
+            }
             Err(error)
         }
     }
@@ -160,7 +197,10 @@ fn confirm_edit(app: &mut PhotocraftApp, guide: &Guide) -> Result<(), String> {
     let values = values_of(guide, original);
     let params = match crate::guide_edit::finish(app, &values) {
         Ok(Some((params, _))) => params,
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+            app.ui.guide_precision = None;
+            return Ok(());
+        }
         Err(error) => {
             if crate::guide_edit::retryable(app) {
                 // The typed proposal is shown as the guide the dialog edits, so it opens on the typed values.
@@ -172,12 +212,17 @@ fn confirm_edit(app: &mut PhotocraftApp, guide: &Guide) -> Result<(), String> {
                 if let Some(draft) = app.guide_edit.as_mut() {
                     draft.dialog = id;
                 }
+                if let Some(draft) = app.ui.guide_precision.as_mut() {
+                    draft.dialog = id;
+                }
             } else {
                 app.guide_edit = None;
+                app.ui.guide_precision = None;
             }
             return Err(error);
         }
     };
+    app.ui.guide_precision = None;
     let (from, to) = (params["orientation"] == "vertical", params["newOrientation"] == "vertical");
     let index = if from == to {
         params["index"].as_u64().and_then(|i| usize::try_from(i).ok())
@@ -203,6 +248,62 @@ pub fn edit_preview<'a>(app: &'a PhotocraftApp, doc: &photocraft_doc::Document) 
 pub(crate) fn canvas_key(app: &PhotocraftApp) -> Option<String> {
     let doc = &app.session.active()?.doc;
     edit_preview(app, doc).map(|guides| format!("{guides:?}"))
+}
+
+/// VEXEL's companion field for the hosted guide dialog. The hosted Position control submits only
+/// its evaluated pixel value; this field keeps the raw expression and wins when it is non-empty.
+pub fn show_precision_window(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let Some(id) = dialog_id(app) else {
+        app.ui.guide_precision = None;
+        return;
+    };
+    if app.ui.guide_precision.as_ref().is_none_or(|draft| draft.dialog != id) {
+        app.ui.guide_precision = Some(PrecisionDraft { dialog: id, text: String::new() });
+    }
+    let Some(values) = app.framework.dialogs.get_by_id::<HostedNewGuideDialog>(id).map(|dialog| *dialog.values()) else {
+        return;
+    };
+    let Some(doc) = app.session.active().map(|state| state.doc.size) else {
+        return;
+    };
+    let vertical = values.along == Axis::Y;
+    let extent = if vertical { f64::from(doc.width) } else { f64::from(doc.height) };
+    let dpi = app.session.active().map_or(72.0, |state| f64::from(state.doc.resolution_dpi));
+    let points_per_inch = app.session.prefs().units_and_rulers.point_size.per_inch();
+
+    let Some(mut draft) = app.ui.guide_precision.take() else {
+        return;
+    };
+    let mut text = draft.text.clone();
+    egui::Window::new("Precision guide position")
+        .id(egui::Id::unique("vexel_guide_precision_position"))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::RIGHT_TOP, [-20.0, 90.0])
+        .show(ctx, |ui| {
+            ui.label("Precision expression (optional; overrides the Position field)");
+            ui.add(egui::TextEdit::singleline(&mut text).hint_text("e.g. 40mm - 5mm or 50% + 10mm").desired_width(280.0));
+            if text.trim().is_empty() {
+                ui.weak("Using the hosted dialog's Position value.");
+            } else {
+                let to_px = |n: f64, unit: Unit| unit.to_px(n, dpi, extent, points_per_inch);
+                let evaluated = Unit::eval_length(text.trim(), Unit::Pixels, to_px).filter(|px| px.is_finite() && px.abs() <= 1_000_000.0);
+                match evaluated {
+                    Some(px) => {
+                        ui.label(format!("= {px:.3} px"));
+                    }
+                    None => {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 70), "Invalid expression or out of range");
+                    }
+                }
+                if ui.button("Clear expression").clicked() {
+                    text.clear();
+                }
+            }
+        });
+    draft.text = text;
+    app.ui.guide_precision = Some(draft);
 }
 
 /// The open New Guide dialog's id (also while Edit Selected Guides is open), for drivers outside the crate.

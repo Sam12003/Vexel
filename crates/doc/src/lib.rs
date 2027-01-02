@@ -991,6 +991,18 @@ pub struct Guides {
     /// Stored guide colours. Older files without a colour entry use the current guide preference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<GuideColor>,
+    /// Expressions that created guides precisely (for example "50% + 10mm"). They are stored with
+    /// the document so Image Size and Canvas Size can re-evaluate them. Older files have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precision: Vec<GuidePrecision>,
+}
+
+/// A guide's persistent precision expression, keyed by orientation and position like [`GuideColor`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub struct GuidePrecision {
+    pub vertical: bool,
+    pub position: f64,
+    pub expression: String,
 }
 
 /// One guide's own colour. It is keyed by orientation and position, not by index, so code that
@@ -1034,6 +1046,35 @@ impl Guides {
     pub fn prune_colors(&mut self) {
         let (h, v) = (&self.horizontal, &self.vertical);
         self.colors.retain(|c| if c.vertical { v.contains(&c.position) } else { h.contains(&c.position) });
+    }
+
+    /// The expression attached to the guide at `position`, if it was made with one.
+    pub fn precision_expression(&self, vertical: bool, position: f64) -> Option<&str> {
+        self.precision.iter().find(|p| p.vertical == vertical && p.position == position).map(|p| p.expression.as_str())
+    }
+
+    /// Attach or clear the precision expression for the guide at `position`.
+    pub fn set_precision_expression(&mut self, vertical: bool, position: f64, expression: Option<String>) {
+        self.precision.retain(|p| !(p.vertical == vertical && p.position == position));
+        if let Some(expression) = expression {
+            self.precision.push(GuidePrecision { vertical, position, expression });
+        }
+    }
+
+    /// Carry the expression from one guide key to another. Like colours, an expression at the old
+    /// key survives while another guide still occupies that position.
+    pub fn move_precision_expression(&mut self, from_vertical: bool, from_position: f64, to_vertical: bool, to_position: f64) {
+        let Some(expression) = self.precision_expression(from_vertical, from_position).map(str::to_owned) else { return };
+        if (from_vertical, from_position) != (to_vertical, to_position) {
+            self.set_precision_expression(to_vertical, to_position, Some(expression));
+        }
+        self.prune_precision();
+    }
+
+    /// Drop expressions whose guide no longer exists (after a guide moved, was deleted or cleared).
+    pub fn prune_precision(&mut self) {
+        let (h, v) = (&self.horizontal, &self.vertical);
+        self.precision.retain(|p| if p.vertical { v.contains(&p.position) } else { h.contains(&p.position) });
     }
 }
 

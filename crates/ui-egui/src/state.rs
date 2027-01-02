@@ -583,6 +583,10 @@ pub struct UiState {
     /// The guide a Move-tool click selected (`guide_select`): drawn blue, Delete removes it.
     #[serde(default)]
     pub selected_guide: Option<crate::guide_select::SelectedGuide>,
+    /// Optional raw precision expression entered in VEXEL's companion field while the
+    /// framework-hosted New Guide / Edit Selected Guides dialog is open.
+    #[serde(skip)]
+    pub guide_precision: Option<crate::new_guide_ui::PrecisionDraft>,
     /// What a Path Selection click on another layer's shape (Select: Active Layers) left active with its path not
     /// selected (#27735); read it through `vector_ui::shape_path_unselected`.
     #[serde(skip)]
@@ -944,6 +948,7 @@ impl Default for UiState {
             color_hud_hue: 0.0,
             canvas_tool_menu: None,
             selected_guide: None,
+            guide_precision: None,
             unselected_shape_path: None,
             brush_tool: Tool::Brush,
             tool_brushes: Vec::new(),

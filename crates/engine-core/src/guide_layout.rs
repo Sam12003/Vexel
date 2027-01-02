@@ -236,9 +236,10 @@ pub fn calculate(s: &Session, p: &Value) -> Result<Layout> {
         } else {
             guides = Guides::default();
         }
-        // Cleared guides take their colours along, so a new guide at the same place doesn't
-        // inherit one.
+        // Cleared guides take their colours and precision expressions along, so a new guide at
+        // the same place doesn't inherit them.
         guides.prune_colors();
+        guides.prune_precision();
     }
     let color = crate::cmd::edit_cmds::guide_color(p)?.unwrap_or_else(|| preference_color(s));
     let (first_horizontal, first_vertical) = (guides.horizontal.len(), guides.vertical.len());

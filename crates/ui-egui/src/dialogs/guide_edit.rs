@@ -104,7 +104,7 @@ fn prepare(app: &PhotocraftApp, draft: &mut Draft, values: &NewGuideValues) -> R
     if stale(app, draft) {
         return Err("The document or guide changed. Reopen Edit Selected Guides.".into());
     }
-    let params = crate::new_guide_ui::params(values, Some(&draft.target));
+    let params = crate::new_guide_ui::params_for(app, values, Some(&draft.target));
     if draft.params.as_ref() == Some(&params) {
         return draft.error.clone().map_or(Ok(()), Err);
     }

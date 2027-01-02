@@ -1077,6 +1077,7 @@ fn clear_artboard_guides(s: &mut Session) -> Result<Value> {
         doc.guides.vertical.retain(|x| !inside_x(x));
         doc.guides.horizontal.retain(|y| !inside_y(y));
         doc.guides.prune_colors();
+        doc.guides.prune_precision();
         Ok(())
     })?;
     Ok(json!({"cleared": n}))

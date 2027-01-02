@@ -2192,3 +2192,77 @@ fn copying_a_group_in_an_artboard_copies_the_stroke_colours_the_canvas_shows() {
         assert!((copied[c] - shown[c]).abs() <= 2.0 / 255.0, "channel {c}: copied {copied:?} vs shown {shown:?} (bounds {:?})", clip.bounds);
     }
 }
+
+#[test]
+fn precision_guide_expression_persists_and_survives_image_and_canvas_resize() {
+    let mut s = session();
+    s.execute("image.imageSize", json!({"resolution": 72, "resample": "none"})).unwrap();
+    s.execute("view.newGuide", json!({"orientation": "vertical", "position": "10mm"})).unwrap();
+    s.execute("view.newGuide", json!({"orientation": "horizontal", "position": "50%"})).unwrap();
+    let expected_10mm = 10.0 / 25.4 * 72.0;
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.vertical[0] - expected_10mm).abs() < 1e-6);
+        assert_eq!(g.precision_expression(true, g.vertical[0]), Some("10mm"));
+        assert_eq!(g.precision_expression(false, g.horizontal[0]), Some("50%"));
+    }
+    // A physical length stays 10 mm when the image is resampled, rather than scaling with pixels.
+    s.execute("image.imageSize", json!({"width": 200, "height": 150, "resample": "nearest"})).unwrap();
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.vertical[0] - expected_10mm).abs() < 1e-6, "10 mm re-evaluated at the same dpi");
+        assert!((g.horizontal[0] - 75.0).abs() < 1e-6, "50% follows the new height");
+        assert_eq!(g.precision_expression(true, g.vertical[0]), Some("10mm"));
+        assert_eq!(g.precision_expression(false, g.horizontal[0]), Some("50%"));
+    }
+    // Resolution-only changes re-evaluate physical units without resampling pixels.
+    s.execute("image.imageSize", json!({"resolution": 144, "resample": "none"})).unwrap();
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.vertical[0] - expected_10mm * 2.0).abs() < 1e-6, "10 mm at 144 dpi");
+    }
+    // Canvas Size moves the guide keys first, then precision expressions resolve against the new dimensions.
+    s.execute("image.canvasSize", json!({"width": 300, "height": 200, "anchor": "center"})).unwrap();
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.horizontal[0] - 100.0).abs() < 1e-6, "50% of the new 200 px height");
+        assert_eq!(g.precision_expression(false, g.horizontal[0]), Some("50%"));
+    }
+    // The expression is part of document serialization, not only transient memory.
+    let json = serde_json::to_string(&s.active().unwrap().doc.guides).unwrap();
+    let restored: photocraft_doc::Guides = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored, s.active().unwrap().doc.guides);
+    assert_eq!(restored.precision_expression(true, restored.vertical[0]), Some("10mm"));
+}
+
+#[test]
+fn editing_or_dragging_a_precision_guide_updates_or_clears_its_expression() {
+    let mut s = session();
+    s.execute("view.newGuide", json!({"orientation": "vertical", "position": 20})).unwrap();
+    assert!(s.active().unwrap().doc.guides.precision.is_empty());
+    s.execute("view.editGuide", json!({"orientation": "vertical", "index": 0, "position": "50%"})).unwrap();
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.vertical[0] - 50.0).abs() < 1e-6);
+        assert_eq!(g.precision_expression(true, g.vertical[0]), Some("50%"));
+    }
+    // Turning the guide without a typed position re-evaluates the same expression on the other axis.
+    s.execute("view.moveGuide", json!({"orientation": "vertical", "index": 0, "toOrientation": "horizontal", "position": 50})).unwrap();
+    {
+        let g = &s.active().unwrap().doc.guides;
+        assert!((g.horizontal[0] - 50.0).abs() < 1e-6);
+        assert_eq!(g.precision_expression(false, g.horizontal[0]), Some("50%"));
+    }
+    // A drag supplies a numeric pixel position and clears precision metadata.
+    s.execute("view.moveGuide", json!({"orientation": "horizontal", "index": 0, "position": 30})).unwrap();
+    assert!(s.active().unwrap().doc.guides.precision.is_empty());
+    // Editing with a new expression replaces the old one; a numeric edit clears it.
+    s.execute("view.editGuide", json!({"orientation": "horizontal", "index": 0, "position": "30 + 10"})).unwrap();
+    assert_eq!(s.active().unwrap().doc.guides.precision_expression(false, 40.0), Some("30 + 10"));
+    s.execute("view.editGuide", json!({"orientation": "horizontal", "index": 0, "position": 45})).unwrap();
+    assert!(s.active().unwrap().doc.guides.precision.is_empty());
+    // Deleting removes its expression too.
+    s.execute("view.newGuide", json!({"orientation": "vertical", "position": "25%"})).unwrap();
+    s.execute("view.deleteGuide", json!({"orientation": "vertical", "index": 0})).unwrap();
+    assert!(s.active().unwrap().doc.guides.precision.is_empty());
+}

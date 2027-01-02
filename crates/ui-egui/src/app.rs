@@ -503,6 +503,7 @@ impl eframe::App for PhotocraftApp {
         let last_error = photocraft_raster::spill::last_error();
         show_scratch_status(&mut self.ui, &mut self.shown_scratch_error, &mut self.blocked_scratch_status, integrity, last_error);
         self.ui_frame(ui, frame);
+        crate::new_guide_ui::show_precision_window(self, ui.ctx());
         crate::menus::forget_clipboard_kinds_after_copy(self);
     }
 }

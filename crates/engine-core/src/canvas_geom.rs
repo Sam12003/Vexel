@@ -294,6 +294,9 @@ pub(crate) fn transform_doc_marks(doc: &mut Document, a: &Affine) {
         for c in &mut g.colors {
             c.position = if c.vertical { m0 * c.position + tx } else { m3 * c.position + ty };
         }
+        for p in &mut g.precision {
+            p.position = if p.vertical { m0 * p.position + tx } else { m3 * p.position + ty };
+        }
     } else if m0.abs() < EPS && m3.abs() < EPS {
         // A horizontal guide at y becomes a vertical one at x' = m2·y + tx, and vice versa.
         let v: Vec<f64> = g.horizontal.iter().map(|y| m2 * y + tx).collect();
@@ -304,11 +307,59 @@ pub(crate) fn transform_doc_marks(doc: &mut Document, a: &Affine) {
             c.position = if c.vertical { m1 * c.position + ty } else { m2 * c.position + tx };
             c.vertical = !c.vertical;
         }
+        for p in &mut g.precision {
+            p.position = if p.vertical { m1 * p.position + ty } else { m2 * p.position + tx };
+            p.vertical = !p.vertical;
+        }
     } else {
         g.horizontal.clear();
         g.vertical.clear();
         g.colors.clear();
+        g.precision.clear();
     }
+}
+
+/// Re-evaluates every persisted precision expression against the document's current width, height
+/// and resolution. Image Size and Canvas Size call this after updating `doc.size`, so "50%" stays
+/// centered and "40mm - 5mm" keeps its physical length.
+pub(crate) fn reevaluate_precision_guides(doc: &mut Document, point_ppi: f64) {
+    use crate::prefs::Unit;
+
+    doc.guides.prune_precision();
+    let width = f64::from(doc.size.width);
+    let height = f64::from(doc.size.height);
+    let dpi = f64::from(doc.resolution_dpi);
+    let updates: Vec<_> = doc
+        .guides
+        .precision
+        .iter()
+        .filter_map(|entry| {
+            let extent = if entry.vertical { width } else { height };
+            let to_px = |n: f64, unit: Unit| unit.to_px(n, dpi, extent, point_ppi);
+            let px = Unit::eval_length(&entry.expression, Unit::Pixels, to_px)?;
+            (px.is_finite() && px.abs() <= 1_000_000.0).then_some((entry.clone(), px))
+        })
+        .collect();
+    for (entry, px) in updates {
+        if px == entry.position {
+            continue;
+        }
+        let list = if entry.vertical { &mut doc.guides.vertical } else { &mut doc.guides.horizontal };
+        for value in list.iter_mut() {
+            if *value == entry.position {
+                *value = px;
+            }
+        }
+        for color in &mut doc.guides.colors {
+            if color.vertical == entry.vertical && color.position == entry.position {
+                color.position = px;
+            }
+        }
+        if let Some(current) = doc.guides.precision.iter_mut().find(|p| p.vertical == entry.vertical && p.position == entry.position) {
+            current.position = px;
+        }
+    }
+    doc.guides.prune_precision();
 }
 
 /// Runs `f` (Image Size, Canvas Size, Image Rotation, Crop, Trim and others) and puts the count points back where they

@@ -419,3 +419,32 @@ fn typing_a_position_changes_the_canvas_version() {
     set(&mut h, id, "position", json!(30.0));
     assert_ne!(crate::panels::region_versions::canvas(h.state()), first);
 }
+
+#[test]
+fn companion_precision_expression_overrides_the_hosted_numeric_position() {
+    let mut h = harness("pixels");
+    let id = open_new(&mut h);
+    // The hosted field has a different evaluated value; the raw companion expression wins.
+    set_guide(&mut h, id, "horizontal", 7.0);
+    h.state_mut().ui.guide_precision = Some(PrecisionDraft { dialog: id, text: "50% + 10mm".into() });
+    assert!(confirm(&mut h, id));
+    let expected = 100.0 + 10.0 / 25.4 * 100.0;
+    let g = &h.state().session.active().unwrap().doc.guides;
+    assert!((g.horizontal[0] - expected).abs() < 1e-6, "{:?}", g.horizontal);
+    assert_eq!(g.precision_expression(false, g.horizontal[0]), Some("50% + 10mm"));
+}
+
+#[test]
+fn editing_guide_colour_preserves_the_existing_precision_expression() {
+    let mut h = harness("pixels");
+    h.state_mut().run(COMMAND, json!({"orientation": "vertical", "position": "10mm"})).unwrap();
+    crate::guide_select::select(h.state_mut(), true, 0);
+    let id = open_edit_dialog(&mut h);
+    assert_eq!(h.state().ui.guide_precision.as_ref().map(|d| d.text.as_str()), Some("10mm"));
+    set(&mut h, id, "color", magenta());
+    assert!(confirm(&mut h, id));
+    let g = &h.state().session.active().unwrap().doc.guides;
+    let position = g.vertical[0];
+    assert_eq!(g.precision_expression(true, position), Some("10mm"));
+    assert_eq!(g.color(true, position), Some([0xff, 0x00, 0xff]));
+}

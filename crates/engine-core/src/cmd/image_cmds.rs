@@ -476,6 +476,7 @@ fn image_size(s: &mut Session, p: &Value) -> Result<Value> {
         check_resample_budget("image.imageSize", &d.doc, nw, nh, ", or turn Resample off to change only the resolution")?;
     }
     let scale_styles = p.get("scaleStyles").and_then(Value::as_bool).unwrap_or(true);
+    let point_per_inch = s.prefs().units_and_rulers.point_size.per_inch();
     // Only the explicit Preserve Details enlargement exposes this control. Zero and
     // inactive authored values use exactly the existing resampling path.
     let noise = if noise > 0 && matches!(resample, Method::Filter(Resample::PreserveDetails)) && (nw > ow || nh > oh) {
@@ -522,14 +523,16 @@ fn image_size(s: &mut Session, p: &Value) -> Result<Value> {
             // Type keeps its pixel size; resampling below then scales it with the pixels.
             crate::canvas_geom::set_resolution(doc, r as f32);
         }
-        let Some(filter) = filter else { return Ok(doc.size) };
         // Resampling to a new pixel size drops the selection rather than scaling it, as Photoshop
         // does (#13856); undo brings it back with the old size. Taken before the resample so it
-        // isn't scaled for nothing. A resolution-only change (returned above) keeps it.
-        if (nw, nh) != (ow, oh) {
-            doc.selection = None;
+        // isn't scaled for nothing. A resolution-only change keeps it.
+        if let Some(filter) = filter {
+            if (nw, nh) != (ow, oh) {
+                doc.selection = None;
+            }
+            crate::canvas_geom::keeping_count_points(doc, |doc| resample_doc_with_noise(doc, "image.imageSize", nw, nh, filter, scale_styles, noise))?;
         }
-        crate::canvas_geom::keeping_count_points(doc, |doc| resample_doc_with_noise(doc, "image.imageSize", nw, nh, filter, scale_styles, noise))?;
+        crate::canvas_geom::reevaluate_precision_guides(doc, point_per_inch);
         Ok(doc.size)
     };
     // The size the document has now: without resampling `width`/`height` are ignored (#1815).
@@ -663,6 +666,7 @@ pub(crate) fn resample_doc_with_noise(
     // Vector geometry, guides and marks scale with the pixels; vectors re-render sharp.
     crate::canvas_geom::transform_geometry(doc, &photocraft_geom::Affine { m: [sx, 0.0, 0.0, sy, 0.0, 0.0] });
     doc.size = Size::new(nw, nh);
+    crate::canvas_geom::reevaluate_precision_guides(doc, 72.0);
     crate::canvas_geom::refresh_before_mockups(doc);
     if noise.is_some() {
         crate::smart_cmds::restore_unrendered(doc, taken, |c, _| resize_image_surface(c, sx, sy, filter, canvas, noise))?;
@@ -1229,6 +1233,7 @@ fn canvas_size(s: &mut Session, p: &Value) -> Result<Value> {
     s.set_sampler_map(photocraft_geom::Affine::translate(f64::from(dx), f64::from(dy)));
     let cuts_background = s.active().is_some_and(|d| cuts_background(&d.doc, nw, nh));
     s.set_canvas_step(CanvasStep::Canvas { offset: (dx, dy), size: Size::new(nw, nh), cut_background: cuts_background });
+    let point_per_inch = s.prefs().units_and_rulers.point_size.per_inch();
     s.edit("Canvas Size", |doc, _| {
         crate::canvas_geom::keeping_count_points(doc, |doc| translate_doc(doc, "image.canvasSize", dx, dy))?;
         // The reference application drops the selection when the canvas size changes (#14539);
@@ -1237,6 +1242,7 @@ fn canvas_size(s: &mut Session, p: &Value) -> Result<Value> {
             doc.selection = None;
         }
         doc.size = Size::new(nw, nh);
+        crate::canvas_geom::reevaluate_precision_guides(doc, point_per_inch);
         if nw > ow as u32 || nh > oh as u32 {
             drop_fill_caches(&mut doc.layers);
         }
